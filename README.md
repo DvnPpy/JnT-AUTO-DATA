@@ -1,6 +1,6 @@
-# JnT Auto Data
+# JnT Auto Data (v1.0.0)
 
-Aplikasi desktop Windows (standalone `.exe`, tanpa browser & tanpa folder data wajib) untuk otomatisasi pembersihan scan awal, pemecahan batch per 500/200, serta penggabungan & validasi file raw **Monitor Delivery** dan **Monitor Sampai** menjadi laporan Excel multi-sheet siap pakai.
+Aplikasi desktop Windows (standalone `.exe`, tanpa browser & tanpa folder data wajib) untuk otomatisasi pembersihan scan awal, pemecahan batch per 500/200, serta penggabungan & validasi file raw **Monitor Delivery** dan **Monitor Sampai** menjadi laporan Excel multi-sheet siap pakai — lengkap dengan **Auto-Update otomatis dari GitHub**.
 
 ## Fitur Utama
 
@@ -27,8 +27,17 @@ Aplikasi desktop Windows (standalone `.exe`, tanpa browser & tanpa folder data w
      - `KETERANGAN`: `=IF(G2="","Belum Scan Sampai",IF(H2<=2,"Aman",IF(H2<=4,"Perhatian","STUCK")))`
    - Dilengkapi *Conditional Formatting* otomatis untuk status `Aman`, `Perhatian`, `STUCK`, dan `Belum Scan Sampai`.
 
-5. **Pengaturan Dinamis**
-   - Ubah ambang batas hari `STUCK`, ukuran batch (`500`/`200`), serta aturan prefix & digit resi langsung dari Tab Pengaturan (tersimpan di `%APPDATA%\JnTAutoData\config.json`).
+5. **Pengaturan Dinamis & Auto-Update GitHub**
+   - Setiap kali **`JnT Auto Data.exe`** dibuka, aplikasi otomatis mengecek versi terbaru di GitHub (`version.json` di branch `main` maupun GitHub Releases).
+   - Jika tersedia versi lebih baru, aplikasi **otomatis mengunduh `.exe` terbaru, memverifikasi checksum SHA-256 & header Windows PE, menimpa aplikasi lama secara aman, lalu membuka ulang aplikasi versi baru secara otomatis**.
+   - Jika sedang offline, aplikasi tetap berjalan normal tanpa error mengganggu.
+   - Pengaturan ambang batas hari `STUCK`, ukuran batch (`500`/`200`), prefix resi, serta toggle auto-update tersimpan di `%APPDATA%\JnTAutoData\config.json`.
+
+## Cara Rilis Update Baru (Contoh ke v1.0.1 / v1.1.0)
+
+1. Ubah `APP_VERSION` di `source/version.py` (misal `"1.0.1"`).
+2. Jalankan `source/setup_dan_jalankan.bat` lalu pilih **`[2]`** — script otomatis rebuild `JnT Auto Data.exe` dan memperbarui `version.json` beserta checksum `sha256` barunya.
+3. Push ke GitHub (`git add . && git commit -m "Release v1.0.1" && git push`). Semua PC yang membuka `JnT Auto Data.exe` versi lama akan otomatis ter-update!
 
 ## Cara Penggunaan
 

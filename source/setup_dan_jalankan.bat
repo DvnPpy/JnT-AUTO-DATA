@@ -60,6 +60,8 @@ if "%PILIH%"=="2" (
         pause
         exit /b 1
     )
+    echo [INFO] Memperbarui version.json ^& checksum SHA-256 otomatis...
+    python -c "import datetime, json, os; from version import APP_NAME, APP_VERSION, DEFAULT_EXE_URL; from updater import compute_sha256; exe=os.path.abspath(os.path.join('..', 'JnT Auto Data.exe')); vj=os.path.abspath(os.path.join('..', 'version.json')); old=json.load(open(vj, encoding='utf-8')) if os.path.exists(vj) else {}; data={'app_name': APP_NAME, 'version': APP_VERSION, 'release_date': datetime.date.today().isoformat(), 'download_url': DEFAULT_EXE_URL, 'sha256': compute_sha256(exe), 'notes': old.get('notes', f'Rilis versi v{APP_VERSION}')}; json.dump(data, open(vj, 'w', encoding='utf-8'), indent=2, ensure_ascii=False); print('version.json updated:', data['version'], data['sha256'][:16])"
     echo.
     echo [SUKSES] JnT Auto Data.exe berhasil dibuat di folder APLIKASI!
     pause

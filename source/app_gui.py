@@ -27,6 +27,14 @@ from data_engine import (
     read_csv_rows,
     read_excel_sheet_rows,
 )
+from updater import (
+    UpdateInfo,
+    check_for_updates,
+    download_update_exe,
+    is_running_as_exe,
+    launch_self_replace_and_restart,
+)
+from version import APP_NAME, APP_VERSION, GITHUB_OWNER, GITHUB_REPO
 from win_dnd import WindowsFileDropHook
 
 
@@ -70,7 +78,7 @@ class JnTAutoDataApp(tk.Tk):
     def __init__(self):
         _enable_dpi_awareness()
         super().__init__()
-        self.title("JnT Auto Data — Otomatisasi Gabung & Validasi Data Delivery")
+        self.title(f"{APP_NAME} v{APP_VERSION} — Otomatisasi Gabung & Validasi Data Delivery")
         self.geometry("1220x780")
         self.minsize(1020, 680)
         self.configure(bg=BG_APP)
@@ -81,6 +89,7 @@ class JnTAutoDataApp(tk.Tk):
         self.stage2_files: List[str] = []
         self.stage2_result: Optional[Stage2Result] = None
         self._busy = False
+        self._updating = False
 
         self._setup_styles()
         self._build_header()
@@ -89,6 +98,10 @@ class JnTAutoDataApp(tk.Tk):
 
         # Enable native Windows Drag & Drop across the entire window
         self._dnd_hook = WindowsFileDropHook(self, self._on_files_dropped)
+
+        # Auto-check GitHub update shortly after startup
+        if self.config_data.get("auto_update", True):
+            self.after(1200, lambda: self._check_updates_async(manual=False))
 
     def _log_error(self, title: str, exc_text: str):
         try:
@@ -181,11 +194,20 @@ class JnTAutoDataApp(tk.Tk):
         left.pack(side="left", padx=18, pady=8)
         tk.Label(
             left,
-            text="JnT Auto Data",
+            text=APP_NAME,
             bg=BG_HEADER,
             fg="#FFFFFF",
             font=("Segoe UI", 16, "bold"),
         ).pack(side="left")
+        tk.Label(
+            left,
+            text=f" v{APP_VERSION} ",
+            bg="#0EA5E9",
+            fg="#FFFFFF",
+            font=("Segoe UI", 9, "bold"),
+            padx=5,
+            pady=1,
+        ).pack(side="left", padx=(8, 0), pady=(3, 0))
         tk.Label(
             left,
             text="  |  Otomatisasi Gabung & Validasi Delivery + Scan Sampai",
@@ -196,12 +218,36 @@ class JnTAutoDataApp(tk.Tk):
 
         right = tk.Frame(hdr, bg=BG_HEADER)
         right.pack(side="right", padx=18)
+
+        self.btn_check_update = self._make_button(
+            right,
+            "↻ Cek Update",
+            lambda: self._check_updates_async(manual=True),
+            bg="#334155",
+            fg="#F8FAFC",
+            padx=10,
+            pady=4,
+            font_size=8,
+        )
+        self.btn_check_update.pack(side="right", padx=(8, 0))
+
+        self.lbl_update_status = tk.Label(
+            right,
+            text=f"  v{APP_VERSION}  ",
+            bg="#1E293B",
+            fg="#CBD5E1",
+            font=("Segoe UI", 8, "bold"),
+            padx=8,
+            pady=4,
+        )
+        self.lbl_update_status.pack(side="right", padx=(8, 0))
+
         self.lbl_header_badge = tk.Label(
             right,
             text="  Drag & Drop Aktif  ",
             bg="#1E3A8A",
             fg="#BFDBFE",
-            font=("Segoe UI", 9, "bold"),
+            font=("Segoe UI", 8, "bold"),
             padx=8,
             pady=4,
         )
@@ -1321,11 +1367,31 @@ class JnTAutoDataApp(tk.Tk):
         ttk.Entry(num_range, textvariable=self.var_cfg_nmax, width=6).pack(side="left", padx=6)
         tk.Label(num_range, text="digit", bg=BG_CARD, fg=TEXT_MUTED).pack(side="left")
 
+        # Section 4: Auto Update GitHub
+        tk.Label(
+            inner,
+            text=f"4. Update Otomatis GitHub (Versi Saat Ini: v{APP_VERSION})",
+            bg=BG_CARD,
+            fg=TEXT_DARK,
+            font=("Segoe UI", 11, "bold"),
+        ).grid(row=12, column=0, columnspan=3, sticky="w", pady=(16, 6))
+
+        self.var_cfg_auto_upd = tk.BooleanVar(value=bool(self.config_data.get("auto_update", True)))
+        tk.Checkbutton(
+            inner,
+            text=f"Otomatis cek, download & timpa aplikasi terbaru dari GitHub ({GITHUB_OWNER}/{GITHUB_REPO}) saat dibuka",
+            variable=self.var_cfg_auto_upd,
+            bg=BG_CARD,
+            fg=TEXT_DARK,
+            activebackground=BG_CARD,
+        ).grid(row=13, column=0, columnspan=3, sticky="w", pady=4)
+
         # Save / Reset Buttons
         btn_cfg = tk.Frame(inner, bg=BG_CARD)
-        btn_cfg.grid(row=12, column=0, columnspan=3, sticky="w", pady=(20, 0))
+        btn_cfg.grid(row=14, column=0, columnspan=3, sticky="w", pady=(18, 0))
         self._make_button(btn_cfg, "💾 Simpan Pengaturan", self._save_settings, bg=SUCCESS, padx=16, pady=8).pack(side="left", padx=(0, 10))
-        self._make_button(btn_cfg, "↺ Reset Default", self._reset_settings, bg="#64748B", padx=14, pady=8).pack(side="left")
+        self._make_button(btn_cfg, "↺ Reset Default", self._reset_settings, bg="#64748B", padx=14, pady=8).pack(side="left", padx=(0, 10))
+        self._make_button(btn_cfg, "↻ Cek Update Sekarang", lambda: self._check_updates_async(manual=True), bg=PRIMARY, padx=14, pady=8).pack(side="left")
 
         inner.grid_columnconfigure(2, weight=1)
 
@@ -1373,6 +1439,7 @@ class JnTAutoDataApp(tk.Tk):
                 "allow_numeric_waybill": bool(self.var_cfg_num_ok.get()),
                 "numeric_min_digits": nmin,
                 "numeric_max_digits": nmax,
+                "auto_update": bool(self.var_cfg_auto_upd.get()),
             }
         )
         save_config(self.config_data)
@@ -1392,8 +1459,182 @@ class JnTAutoDataApp(tk.Tk):
         self.var_cfg_num_ok.set(bool(self.config_data["allow_numeric_waybill"]))
         self.var_cfg_nmin.set(str(self.config_data["numeric_min_digits"]))
         self.var_cfg_nmax.set(str(self.config_data["numeric_max_digits"]))
+        self.var_cfg_auto_upd.set(bool(self.config_data.get("auto_update", True)))
         self._update_formula_preview()
         self._set_status("Pengaturan dikembalikan ke default.", 100)
+
+    # =========================================================================
+    # GITHUB AUTO-UPDATER
+    # =========================================================================
+    def _check_updates_async(self, manual: bool = False):
+        if self._updating:
+            return
+        self._updating = True
+        try:
+            self.lbl_update_status.config(text="  Mengecek update...  ", bg="#1E293B", fg="#FDE68A")
+            if manual:
+                self.btn_check_update.config(state="disabled")
+                self._set_status("Mengecek versi terbaru di GitHub...", 20)
+        except Exception:
+            pass
+
+        def worker():
+            info = check_for_updates(APP_VERSION)
+            self.after(0, lambda i=info, m=manual: self._on_update_checked(i, m))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_update_checked(self, info: UpdateInfo, manual: bool):
+        try:
+            self.btn_check_update.config(state="normal")
+        except Exception:
+            pass
+
+        if info.error:
+            self._updating = False
+            self.lbl_update_status.config(text=f"  v{APP_VERSION} • Offline  ", bg="#1E293B", fg="#94A3B8")
+            if manual:
+                self._set_status("Gagal mengecek update GitHub.", 0)
+                messagebox.showwarning(
+                    "Gagal Cek Update",
+                    f"Tidak dapat memeriksa pembaruan dari GitHub.\n\nDetail: {info.error}",
+                )
+            return
+
+        if not info.has_update:
+            self._updating = False
+            self.lbl_update_status.config(text=f"  v{APP_VERSION} • Terbaru ✓  ", bg="#065F46", fg="#D1FAE5")
+            if manual:
+                self._set_status(f"{APP_NAME} v{APP_VERSION} sudah versi terbaru.", 100)
+                messagebox.showinfo(
+                    "Sudah Versi Terbaru",
+                    f"{APP_NAME} v{APP_VERSION} sudah menggunakan versi paling baru di GitHub.",
+                )
+            return
+
+        # Newer version found!
+        self.lbl_update_status.config(
+            text=f"  Update v{info.latest_version} tersedia!  ",
+            bg="#B45309",
+            fg="#FEF3C7",
+        )
+        if not is_running_as_exe():
+            self._updating = False
+            self._set_status(f"Versi baru v{info.latest_version} tersedia di GitHub (mode source .py).", 100)
+            if manual:
+                messagebox.showinfo(
+                    "Update Tersedia (Mode Source)",
+                    f"Versi baru v{info.latest_version} tersedia di GitHub (saat ini v{info.current_version}).\n\n"
+                    f"Catatan: {info.notes or '-'}\n\n"
+                    "Karena aplikasi dijalankan dari source (.py), lakukan 'git pull' atau jalankan versi .exe untuk auto-replace otomatis.",
+                )
+            return
+
+        # Running as standalone EXE -> Auto-download & self-replace!
+        self._start_auto_download_update(info)
+
+    def _start_auto_download_update(self, info: UpdateInfo):
+        dlg = tk.Toplevel(self)
+        dlg.title(f"Memperbarui {APP_NAME}")
+        dlg.geometry("460x190")
+        dlg.resizable(False, False)
+        dlg.configure(bg=BG_CARD)
+        dlg.transient(self)
+        dlg.grab_set()
+        dlg.protocol("WM_DELETE_WINDOW", lambda: None)
+
+        tk.Label(
+            dlg,
+            text=f"Update Otomatis: v{info.current_version}  →  v{info.latest_version}",
+            bg=BG_CARD,
+            fg=TEXT_DARK,
+            font=("Segoe UI", 11, "bold"),
+        ).pack(anchor="w", padx=18, pady=(16, 4))
+
+        notes_txt = info.notes if info.notes else "Mengunduh versi terbaru dari GitHub..."
+        tk.Label(
+            dlg,
+            text=notes_txt,
+            bg=BG_CARD,
+            fg=TEXT_MUTED,
+            font=("Segoe UI", 9),
+            wraplength=420,
+            justify="left",
+        ).pack(anchor="w", padx=18, pady=(0, 10))
+
+        pb = ttk.Progressbar(dlg, mode="determinate", length=420)
+        pb.pack(padx=18, pady=(0, 6))
+
+        lbl_prog = tk.Label(
+            dlg,
+            text="Menghubungkan ke GitHub...",
+            bg=BG_CARD,
+            fg=PRIMARY,
+            font=("Segoe UI", 9, "bold"),
+        )
+        lbl_prog.pack(anchor="w", padx=18)
+
+        def on_progress(done: int, total: int):
+            def ui_upd():
+                if not dlg.winfo_exists():
+                    return
+                if total > 0:
+                    pct = (done / total) * 100.0
+                    pb["value"] = pct
+                    lbl_prog.config(
+                        text=f"Mengunduh: {done / 1048576:.2f} MB / {total / 1048576:.2f} MB ({pct:.0f}%)"
+                    )
+                else:
+                    lbl_prog.config(text=f"Mengunduh: {done / 1048576:.2f} MB...")
+            self.after(0, ui_upd)
+
+        def dl_worker():
+            try:
+                new_path = download_update_exe(
+                    info.download_url,
+                    expected_sha256=info.sha256,
+                    progress_callback=on_progress,
+                )
+                self.after(0, lambda p=new_path: self._apply_downloaded_update(dlg, lbl_prog, p, info.latest_version))
+            except Exception as exc:
+                self._log_error("Auto-Update Download Error", traceback.format_exc())
+                self.after(0, lambda e=exc: self._on_update_failed(dlg, e))
+
+        threading.Thread(target=dl_worker, daemon=True).start()
+
+    def _apply_downloaded_update(self, dlg: tk.Toplevel, lbl_prog: tk.Label, new_path: str, latest_ver: str):
+        try:
+            if dlg.winfo_exists():
+                lbl_prog.config(
+                    text=f"Verifikasi selesai! Memasang v{latest_ver} & memulai ulang...",
+                    fg=SUCCESS,
+                )
+                dlg.update_idletasks()
+            launch_self_replace_and_restart(new_path)
+            self.after(450, self._exit_for_update)
+        except Exception as exc:
+            self._on_update_failed(dlg, exc)
+
+    def _exit_for_update(self):
+        try:
+            self.destroy()
+        except Exception:
+            pass
+        os._exit(0)
+
+    def _on_update_failed(self, dlg: tk.Toplevel, exc: Exception):
+        self._updating = False
+        try:
+            if dlg.winfo_exists():
+                dlg.destroy()
+        except Exception:
+            pass
+        self.lbl_update_status.config(text=f"  v{APP_VERSION} • Update Gagal  ", bg="#991B1B", fg="#FEE2E2")
+        self._set_status("Gagal mengunduh update otomatis.", 0)
+        messagebox.showerror(
+            "Update Gagal",
+            f"Gagal mengunduh atau memasang update terbaru:\n\n{exc}\n\nAplikasi tetap dapat digunakan seperti biasa.",
+        )
 
 
 def run_app():

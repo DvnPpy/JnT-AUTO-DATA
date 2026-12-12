@@ -13,6 +13,7 @@ DEFAULT_CONFIG = {
     "numeric_min_digits": 10,
     "numeric_max_digits": 12,
     "last_export_dir": "",
+    "auto_update": True,
 }
 
 
