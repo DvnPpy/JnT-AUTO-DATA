@@ -1,8 +1,8 @@
 {
   "app_name": "JnT Auto Data",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "release_date": "2026-12-13",
   "download_url": "https://raw.githubusercontent.com/DvnPpy/JnT-AUTO-DATA/main/JnT%20Auto%20Data.exe",
-  "sha256": "a9f8c07395cb9ff85afffb0f4853f76b366586ff5e19e7cf2018ff887e11de2e",
-  "notes": "Rilis v1.0.0: Otomatisasi 2 tahap (Scan & Batch 500/200 + Gabung & Validasi FIX DATA), Drag & Drop Win32 stabil, rumus STUCK TODAY+1, dan Auto-Update GitHub otomatis."
+  "sha256": "8e4b6446568437872b6c9361ff6da26797d31701da0d1c0f2f50d50ade0f2cbf",
+  "notes": "Rilis v1.0.1: Pilihan multi-sheet dengan sistem ceklis di Tahap 1 (gabung beberapa sheet sekaligus dengan deduplikasi lintas sheet & ringkasan per sheet), perbaikan deteksi file multi-sheet, serta penyempurnaan pesan noise angka 16 digit."
 }

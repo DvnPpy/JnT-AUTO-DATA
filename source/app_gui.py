@@ -86,6 +86,9 @@ class JnTAutoDataApp(tk.Tk):
         self.config_data = load_config()
         self.stage1_result: Optional[Stage1Result] = None
         self.stage1_current_file: Optional[str] = None
+        self.stage1_all_sheets: List[str] = []
+        self.stage1_selected_sheets: List[str] = []
+        self._sheet_popup: Optional[tk.Toplevel] = None
         self.stage2_files: List[str] = []
         self.stage2_result: Optional[Stage2Result] = None
         self._busy = False
@@ -360,7 +363,7 @@ class JnTAutoDataApp(tk.Tk):
                 rows = read_csv_rows(fp)
             else:
                 sheets = list_excel_sheets(fp)
-                if len(sheets) > 1 and "Sheet1" in sheets:
+                if len(sheets) > 1:
                     return "stage1_workbook"
                 _, rows = read_excel_sheet_rows(fp)
             for r in rows:
@@ -404,11 +407,23 @@ class JnTAutoDataApp(tk.Tk):
         drop_right = tk.Frame(drop_box, bg=BG_DROP)
         drop_right.pack(side="right", padx=12, pady=8)
 
-        tk.Label(drop_right, text="Sheet:", bg=BG_DROP, fg=TEXT_MUTED, font=("Segoe UI", 9)).pack(side="left", padx=(0, 4))
-        self.var_s1_sheet = tk.StringVar(value="")
-        self.cmb_s1_sheet = ttk.Combobox(drop_right, textvariable=self.var_s1_sheet, width=16, state="readonly")
-        self.cmb_s1_sheet.pack(side="left", padx=(0, 8))
-        self.cmb_s1_sheet.bind("<<ComboboxSelected>>", lambda _e: self._reprocess_stage1_file())
+        self.btn_s1_sheets = tk.Button(
+            drop_right,
+            text="Pilih Sheet (0/0) ▾",
+            command=self._open_sheet_selector_popup,
+            bg="#FFFFFF",
+            fg=TEXT_DARK,
+            activebackground="#E2E8F0",
+            activeforeground=TEXT_DARK,
+            relief="solid",
+            bd=1,
+            cursor="hand2",
+            font=("Segoe UI", 9, "bold"),
+            padx=10,
+            pady=6,
+            state="disabled",
+        )
+        self.btn_s1_sheets.pack(side="left", padx=(0, 8))
 
         self._make_button(drop_right, "Pilih File Excel/CSV", self._browse_stage1_file, bg=PRIMARY).pack(side="left")
 
@@ -531,31 +546,158 @@ class JnTAutoDataApp(tk.Tk):
         if fp:
             self._load_stage1_file(fp)
 
+    def _update_sheet_button_label(self):
+        total = len(self.stage1_all_sheets)
+        sel = len(self.stage1_selected_sheets)
+        if total == 0:
+            self.btn_s1_sheets.config(text="Pilih Sheet (0/0) ▾", state="disabled", bg="#F1F5F9", fg=TEXT_MUTED)
+            return
+        if sel == 1:
+            name = self.stage1_selected_sheets[0]
+            short = name if len(name) <= 16 else name[:14] + "…"
+            txt = f"Sheet: {short} (1/{total}) ▾"
+        else:
+            txt = f"Pilih Sheet ({sel}/{total} dipilih) ▾"
+        self.btn_s1_sheets.config(text=txt, state="normal", bg="#FFFFFF", fg=TEXT_DARK)
+
+    def _open_sheet_selector_popup(self):
+        if not self.stage1_all_sheets:
+            return
+        if self._sheet_popup is not None and self._sheet_popup.winfo_exists():
+            self._sheet_popup.lift()
+            return
+
+        pop = tk.Toplevel(self)
+        self._sheet_popup = pop
+        pop.title("Pilih Sheet (Multi-Ceklis)")
+        pop.configure(bg=BG_CARD)
+        pop.resizable(False, False)
+        pop.transient(self)
+        pop.grab_set()
+
+        # Position cleanly right under the sheet picker button
+        self.update_idletasks()
+        bx = self.btn_s1_sheets.winfo_rootx()
+        by = self.btn_s1_sheets.winfo_rooty() + self.btn_s1_sheets.winfo_height() + 4
+        pop_w = 340
+        row_h = 28
+        list_h = min(260, max(90, len(self.stage1_all_sheets) * row_h + 12))
+        pop_h = list_h + 130
+        screen_w = self.winfo_screenwidth()
+        if bx + pop_w > screen_w - 20:
+            bx = max(20, screen_w - pop_w - 20)
+        pop.geometry(f"{pop_w}x{pop_h}+{bx}+{by}")
+
+        tk.Label(
+            pop,
+            text="Pilih Sheet yang Ingin Digabung",
+            bg=BG_CARD,
+            fg=TEXT_DARK,
+            font=("Segoe UI", 10, "bold"),
+        ).pack(anchor="w", padx=14, pady=(12, 2))
+        tk.Label(
+            pop,
+            text="Ceklis 1 atau lebih sheet (deduplikasi otomatis lintas sheet):",
+            bg=BG_CARD,
+            fg=TEXT_MUTED,
+            font=("Segoe UI", 8),
+        ).pack(anchor="w", padx=14, pady=(0, 8))
+
+        # Quick select/clear bar
+        qbar = tk.Frame(pop, bg=BG_CARD)
+        qbar.pack(fill="x", padx=14, pady=(0, 6))
+
+        sheet_vars = {}
+        selected_set = set(self.stage1_selected_sheets)
+
+        def set_all(val: bool):
+            for v in sheet_vars.values():
+                v.set(val)
+
+        self._make_button(qbar, "✓ Pilih Semua", lambda: set_all(True), bg="#E2E8F0", fg=TEXT_DARK, padx=8, pady=3, font_size=8).pack(side="left", padx=(0, 6))
+        self._make_button(qbar, "✕ Kosongkan", lambda: set_all(False), bg="#E2E8F0", fg=TEXT_DARK, padx=8, pady=3, font_size=8).pack(side="left")
+
+        # Scrollable checkbox list
+        list_outer = tk.Frame(pop, bg="#F8FAFC", highlightbackground=BORDER_CARD, highlightthickness=1)
+        list_outer.pack(fill="both", expand=True, padx=14, pady=(0, 10))
+
+        cvs = tk.Canvas(list_outer, bg="#F8FAFC", highlightthickness=0, height=list_h)
+        sb = ttk.Scrollbar(list_outer, orient="vertical", command=cvs.yview)
+        inner = tk.Frame(cvs, bg="#F8FAFC")
+        inner.bind("<Configure>", lambda _e: cvs.configure(scrollregion=cvs.bbox("all")))
+        cvs.create_window((0, 0), window=inner, anchor="nw")
+        cvs.configure(yscrollcommand=sb.set)
+        cvs.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+        for sname in self.stage1_all_sheets:
+            var = tk.BooleanVar(value=(sname in selected_set))
+            sheet_vars[sname] = var
+            cb = tk.Checkbutton(
+                inner,
+                text=sname,
+                variable=var,
+                bg="#F8FAFC",
+                fg=TEXT_DARK,
+                activebackground="#EFF6FF",
+                font=("Segoe UI", 9),
+                anchor="w",
+                padx=8,
+                pady=3,
+            )
+            cb.pack(fill="x", anchor="w")
+
+        def on_apply():
+            chosen = [s for s in self.stage1_all_sheets if sheet_vars[s].get()]
+            if not chosen:
+                messagebox.showwarning("Belum Ada Sheet", "Pilih minimal 1 sheet untuk diproses.", parent=pop)
+                return
+            self.stage1_selected_sheets = chosen
+            self._update_sheet_button_label()
+            pop.destroy()
+            self._sheet_popup = None
+            self._reprocess_stage1_file()
+
+        def on_cancel():
+            pop.destroy()
+            self._sheet_popup = None
+
+        pop.protocol("WM_DELETE_WINDOW", on_cancel)
+
+        fbar = tk.Frame(pop, bg=BG_CARD)
+        fbar.pack(fill="x", padx=14, pady=(0, 12))
+        self._make_button(fbar, "✓ Terapkan & Proses", on_apply, bg=PRIMARY, padx=12, pady=6, font_size=9).pack(side="right")
+        self._make_button(fbar, "Batal", on_cancel, bg="#64748B", padx=12, pady=6, font_size=9).pack(side="right", padx=(0, 8))
+
     def _load_stage1_file(self, fp: str):
         self.stage1_current_file = fp
         self.lbl_s1_file.config(text=f"File aktif: {fp}")
         if fp.lower().endswith(".xlsx"):
             sheets = list_excel_sheets(fp)
-            self.cmb_s1_sheet["values"] = sheets
+            self.stage1_all_sheets = sheets
             if "Sheet1" in sheets:
-                self.var_s1_sheet.set("Sheet1")
+                self.stage1_selected_sheets = ["Sheet1"]
             elif sheets:
-                self.var_s1_sheet.set(sheets[0])
+                self.stage1_selected_sheets = [sheets[0]]
+            else:
+                self.stage1_selected_sheets = []
         else:
-            self.cmb_s1_sheet["values"] = []
-            self.var_s1_sheet.set("")
+            self.stage1_all_sheets = []
+            self.stage1_selected_sheets = []
+        self._update_sheet_button_label()
         self._reprocess_stage1_file()
 
     def _reprocess_stage1_file(self):
         if not self.stage1_current_file:
             return
         try:
-            sheet = self.var_s1_sheet.get() or None
+            chosen = list(self.stage1_selected_sheets) if self.stage1_selected_sheets else None
             self._set_status(f"Memproses Tahap 1: {os.path.basename(self.stage1_current_file)}...", 40)
-            res = process_stage1_from_file(self.stage1_current_file, self.config_data, sheet_name=sheet)
+            res = process_stage1_from_file(self.stage1_current_file, self.config_data, sheet_names=chosen)
             self._display_stage1_result(res)
+            sheet_info = f" ({len(chosen)} sheet)" if chosen and len(chosen) > 1 else ""
             self._set_status(
-                f"Tahap 1 selesai: {len(res.valid_waybills)} resi valid siap dicopy ({len(res.anomalies)} catatan anomali/duplikat).",
+                f"Tahap 1 selesai{sheet_info}: {len(res.valid_waybills)} resi valid siap dicopy ({len(res.anomalies)} catatan anomali/duplikat).",
                 100,
             )
         except Exception as exc:
@@ -568,9 +710,10 @@ class JnTAutoDataApp(tk.Tk):
             messagebox.showinfo("Kosong", "Tempelkan (Paste) daftar resi terlebih dahulu di kotak sebelah kiri.")
             return
         self.stage1_current_file = None
+        self.stage1_all_sheets = []
+        self.stage1_selected_sheets = []
+        self._update_sheet_button_label()
         self.lbl_s1_file.config(text="Sumber aktif: Paste Manual")
-        self.cmb_s1_sheet["values"] = []
-        self.var_s1_sheet.set("")
         res = process_stage1_from_text(txt, self.config_data)
         self._display_stage1_result(res)
         self._set_status(f"Paste diproses: {len(res.valid_waybills)} resi valid siap dicopy.", 100)
@@ -579,6 +722,9 @@ class JnTAutoDataApp(tk.Tk):
         self.txt_s1_paste.delete("1.0", "end")
         self.stage1_result = None
         self.stage1_current_file = None
+        self.stage1_all_sheets = []
+        self.stage1_selected_sheets = []
+        self._update_sheet_button_label()
         self.lbl_s1_file.config(text="Tarik & lepas file Excel hasil scan ke sini, atau pilih file / paste di bawah.")
         self.s1_kpi_total.config(text="0")
         self.s1_kpi_valid.config(text="0")
@@ -613,6 +759,39 @@ class JnTAutoDataApp(tk.Tk):
 
         b_sampai_size = int(self.config_data.get("batch_scan_sampai", 500))
         b_deliv_size = int(self.config_data.get("batch_monitoring_delivery", 200))
+
+        # Per-sheet summary strip (always helpful when checking 1 or multiple sheets)
+        if res.sheet_stats:
+            st_card = tk.Frame(self.s1_batch_inner, bg="#F8FAFC", highlightbackground="#CBD5E1", highlightthickness=1)
+            st_card.pack(fill="x", pady=(0, 10))
+            title_st = (
+                f"Ringkasan Sheet Dipilih ({len(res.sheet_stats)} sheet digabung, deduplikasi lintas sheet):"
+                if len(res.sheet_stats) > 1
+                else f"Sheet Aktif: {res.sheet_stats[0]['sheet']}"
+            )
+            tk.Label(
+                st_card,
+                text=title_st,
+                bg="#F8FAFC",
+                fg=TEXT_DARK,
+                font=("Segoe UI", 8, "bold"),
+                anchor="w",
+            ).pack(fill="x", padx=8, pady=(6, 3))
+            for st in res.sheet_stats:
+                line = (
+                    f"  • {st['sheet']}  —  Scan: {_fmt_num(st['scanned'])}  |  "
+                    f"Valid Unik Masuk: {_fmt_num(st['valid_added'])}  |  "
+                    f"Duplikat: {_fmt_num(st['dups'])}  |  Noise: {_fmt_num(st['noise'])}"
+                )
+                tk.Label(
+                    st_card,
+                    text=line,
+                    bg="#F8FAFC",
+                    fg="#334155",
+                    font=("Segoe UI", 8),
+                    anchor="w",
+                ).pack(fill="x", padx=8, pady=1)
+            tk.Frame(st_card, bg="#F8FAFC", height=4).pack()
 
         # Section A: Batch Scan Sampai (per 500)
         tk.Label(

@@ -86,6 +86,7 @@ class Stage1Result:
     batches_sampai: List[List[str]] = field(default_factory=list)
     batches_delivery: List[List[str]] = field(default_factory=list)
     column_counts: Dict[str, int] = field(default_factory=dict)
+    sheet_stats: List[Dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -115,7 +116,7 @@ def normalize_waybill(val: Any) -> str:
     if isinstance(val, float):
         if val != val:  # NaN
             return ""
-        if abs(val) < 1e15 and val.is_integer():
+        if abs(val) < 1e16 and val.is_integer():
             return str(int(val))
         return str(val).strip()
 
@@ -230,6 +231,20 @@ def read_excel_sheet_rows(path: str, sheet_name: Optional[str] = None) -> Tuple[
     return actual_name, rows
 
 
+def read_excel_multi_sheets(path: str, sheet_names: List[str]) -> List[Tuple[str, List[Tuple[Any, ...]]]]:
+    """Read multiple sheets from an .xlsx workbook in a single open (read_only=False)."""
+    results: List[Tuple[str, List[Tuple[Any, ...]]]] = []
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        wb = openpyxl.load_workbook(path, data_only=True, read_only=False)
+        for name in sheet_names:
+            if name in wb.sheetnames:
+                ws = wb[name]
+                results.append((ws.title, list(ws.iter_rows(values_only=True))))
+        wb.close()
+    return results
+
+
 def read_csv_rows(path: str) -> List[Tuple[Any, ...]]:
     rows = []
     with open(path, "r", encoding="utf-8-sig", errors="replace", newline="") as f:
@@ -250,82 +265,113 @@ def chunk_list(items: List[str], size: int) -> List[List[str]]:
     return [items[i:i + size] for i in range(0, len(items), size)]
 
 
-def process_stage1_from_rows(
-    rows: List[Tuple[Any, ...]],
+def process_stage1_from_sheet_datasets(
+    datasets: List[Tuple[str, List[Tuple[Any, ...]]]],
     source_label: str,
     config: dict,
 ) -> Stage1Result:
-    """Unpivot, normalize, smart-filter, deduplicate, and batch Stage 1 scan data."""
+    """
+    Unpivot, normalize, smart-filter, deduplicate across ALL selected sheets,
+    track per-sheet statistics, and batch Stage 1 scan data.
+    """
     res = Stage1Result(source_label=source_label)
-    if not rows:
+    if not datasets:
         return res
-
-    # Trim completely empty rows
-    non_empty_rows = [r for r in rows if any(c is not None and str(c).strip() != "" for c in r)]
-    if not non_empty_rows:
-        return res
-
-    max_cols = max(len(r) for r in non_empty_rows)
-    first_row = list(non_empty_rows[0]) + [None] * (max_cols - len(non_empty_rows[0]))
-
-    # Determine if Row 1 is a header row
-    non_blank_first = [c for c in first_row if c is not None and str(c).strip() != ""]
-    header_like_count = sum(1 for c in non_blank_first if _looks_like_stage1_header(c, config))
-    has_header = bool(non_blank_first) and (header_like_count / len(non_blank_first) >= 0.5)
-
-    if has_header:
-        col_names = [
-            str(first_row[i]).strip() if first_row[i] is not None and str(first_row[i]).strip() else f"Kolom {i+1}"
-            for i in range(max_cols)
-        ]
-        data_rows = non_empty_rows[1:]
-        start_row_num = 2
-    else:
-        col_names = [f"Kolom {i+1}" for i in range(max_cols)]
-        data_rows = non_empty_rows
-        start_row_num = 1
 
     seen_valid = set()
     dup_counter = Counter()
     dup_sources = defaultdict(list)
+    multi_sheet = len(datasets) > 1
 
-    # Read column by column (matches Excel workflow order)
-    for c_idx in range(max_cols):
-        cname = col_names[c_idx]
-        col_count = 0
-        for r_offset, row in enumerate(data_rows):
-            if c_idx >= len(row):
-                continue
-            raw_val = row[c_idx]
-            if raw_val is None or str(raw_val).strip() == "":
-                continue
-            row_num = start_row_num + r_offset
-            code = normalize_waybill(raw_val)
-            if not code:
-                continue
-            res.total_scanned += 1
-            col_count += 1
+    for sheet_title, rows in datasets:
+        st_scanned = 0
+        st_valid_added = 0
+        st_dups = 0
+        st_noise = 0
 
-            ok, reason = validate_waybill(code, config)
-            if not ok:
-                res.anomalies.append(
-                    AnomalyRecord(
-                        category="Noise / Salah Scan (Tahap 1)",
-                        value=str(raw_val).strip(),
-                        source=f"{source_label} | {cname} (Baris {row_num})",
-                        detail=reason,
-                    )
+        non_empty_rows = [r for r in rows if any(c is not None and str(c).strip() != "" for c in r)]
+        if not non_empty_rows:
+            if sheet_title:
+                res.sheet_stats.append(
+                    {"sheet": sheet_title, "scanned": 0, "valid_added": 0, "dups": 0, "noise": 0}
                 )
-                continue
+            continue
 
-            if code in seen_valid:
-                dup_counter[code] += 1
-                dup_sources[code].append(f"{cname} (Baris {row_num})")
-            else:
-                seen_valid.add(code)
-                res.valid_waybills.append(code)
-        if col_count > 0:
-            res.column_counts[cname] = col_count
+        max_cols = max(len(r) for r in non_empty_rows)
+        first_row = list(non_empty_rows[0]) + [None] * (max_cols - len(non_empty_rows[0]))
+
+        non_blank_first = [c for c in first_row if c is not None and str(c).strip() != ""]
+        header_like_count = sum(1 for c in non_blank_first if _looks_like_stage1_header(c, config))
+        has_header = bool(non_blank_first) and (header_like_count / len(non_blank_first) >= 0.5)
+
+        if has_header:
+            col_names = [
+                str(first_row[i]).strip() if first_row[i] is not None and str(first_row[i]).strip() else f"Kolom {i+1}"
+                for i in range(max_cols)
+            ]
+            data_rows = non_empty_rows[1:]
+            start_row_num = 2
+        else:
+            col_names = [f"Kolom {i+1}" for i in range(max_cols)]
+            data_rows = non_empty_rows
+            start_row_num = 1
+
+        src_prefix = f"{source_label} [{sheet_title}]" if sheet_title else source_label
+
+        for c_idx in range(max_cols):
+            cname = col_names[c_idx]
+            col_count = 0
+            for r_offset, row in enumerate(data_rows):
+                if c_idx >= len(row):
+                    continue
+                raw_val = row[c_idx]
+                if raw_val is None or str(raw_val).strip() == "":
+                    continue
+                row_num = start_row_num + r_offset
+                code = normalize_waybill(raw_val)
+                if not code:
+                    continue
+                res.total_scanned += 1
+                st_scanned += 1
+                col_count += 1
+
+                ok, reason = validate_waybill(code, config)
+                if not ok:
+                    st_noise += 1
+                    res.anomalies.append(
+                        AnomalyRecord(
+                            category="Noise / Salah Scan (Tahap 1)",
+                            value=str(raw_val).strip(),
+                            source=f"{src_prefix} | {cname} (Baris {row_num})",
+                            detail=reason,
+                        )
+                    )
+                    continue
+
+                if code in seen_valid:
+                    st_dups += 1
+                    dup_counter[code] += 1
+                    loc = f"[{sheet_title}] {cname} (Baris {row_num})" if multi_sheet and sheet_title else f"{cname} (Baris {row_num})"
+                    dup_sources[code].append(loc)
+                else:
+                    seen_valid.add(code)
+                    res.valid_waybills.append(code)
+                    st_valid_added += 1
+
+            if col_count > 0:
+                col_key = f"[{sheet_title}] {cname}" if multi_sheet and sheet_title else cname
+                res.column_counts[col_key] = col_count
+
+        if sheet_title:
+            res.sheet_stats.append(
+                {
+                    "sheet": sheet_title,
+                    "scanned": st_scanned,
+                    "valid_added": st_valid_added,
+                    "dups": st_dups,
+                    "noise": st_noise,
+                }
+            )
 
     for code, extra_cnt in dup_counter.items():
         loc_text = ", ".join(dup_sources[code][:3])
@@ -346,19 +392,40 @@ def process_stage1_from_rows(
     return res
 
 
-def process_stage1_from_file(path: str, config: dict, sheet_name: Optional[str] = None) -> Stage1Result:
+def process_stage1_from_rows(
+    rows: List[Tuple[Any, ...]],
+    source_label: str,
+    config: dict,
+) -> Stage1Result:
+    """Unpivot, normalize, smart-filter, deduplicate, and batch Stage 1 scan data."""
+    return process_stage1_from_sheet_datasets([("", rows)], source_label, config)
+
+
+def process_stage1_from_file(
+    path: str,
+    config: dict,
+    sheet_name: Optional[str] = None,
+    sheet_names: Optional[List[str]] = None,
+) -> Stage1Result:
     fname = os.path.basename(path)
     if path.lower().endswith(".csv"):
         rows = read_csv_rows(path)
-        return process_stage1_from_rows(rows, fname, config)
+        return process_stage1_from_sheet_datasets([("", rows)], fname, config)
+
+    # Multi-sheet selection takes priority when provided
+    if sheet_names:
+        datasets = read_excel_multi_sheets(path, sheet_names)
+        return process_stage1_from_sheet_datasets(datasets, fname, config)
 
     # Smart default: prefer 'Sheet1' if exists and no sheet explicitly chosen
     if sheet_name is None:
         sheets = list_excel_sheets(path)
         if "Sheet1" in sheets:
             sheet_name = "Sheet1"
+        elif sheets:
+            sheet_name = sheets[0]
     actual_sheet, rows = read_excel_sheet_rows(path, sheet_name=sheet_name)
-    return process_stage1_from_rows(rows, f"{fname} [{actual_sheet}]", config)
+    return process_stage1_from_sheet_datasets([(actual_sheet, rows)], fname, config)
 
 
 def process_stage1_from_text(text: str, config: dict) -> Stage1Result:
