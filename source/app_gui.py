@@ -17,16 +17,22 @@ from data_engine import (
     ExistingFixDataset,
     Stage1Result,
     Stage2Result,
+    StatusSortResult,
+    create_temp_preview_path,
     detect_file_type,
+    detect_status_update_file,
     expand_input_paths,
     export_stage1_batches_excel,
     export_stage2_excel,
+    export_status_sort_excel,
     find_likely_fix_sheet,
     list_excel_sheets,
     load_existing_fix_data,
+    load_status_update_files,
     process_stage1_from_file,
     process_stage1_from_text,
     process_stage2_merge,
+    process_status_sorting,
     read_csv_rows,
     read_excel_sheet_rows,
 )
@@ -95,6 +101,16 @@ class JnTAutoDataApp(tk.Tk):
         self.existing_fix_data: Optional[ExistingFixDataset] = None
         self.stage2_files: List[str] = []
         self.stage2_result: Optional[Stage2Result] = None
+        self.status_files_list: List[str] = []
+        self.status_loaded_meta: List = []
+        self.status_records_map: dict = {}
+        self.status_custom_fix_data: Optional[ExistingFixDataset] = None
+        self.status_result: Optional[StatusSortResult] = None
+        self.status_filtered_rows: List[dict] = []
+        self.status_filter_station: Optional[set] = None
+        self.status_filter_jenis: Optional[set] = None
+        self.status_filter_alasan: Optional[set] = None
+        self.status_filter_ket: Optional[set] = None
         self._busy = False
         self._updating = False
 
@@ -269,16 +285,19 @@ class JnTAutoDataApp(tk.Tk):
 
         self.tab1 = tk.Frame(self.notebook, bg=BG_APP)
         self.tab2 = tk.Frame(self.notebook, bg=BG_APP)
+        self.tab_status = tk.Frame(self.notebook, bg=BG_APP)
         self.tab3 = tk.Frame(self.notebook, bg=BG_APP)
         self.tab4 = tk.Frame(self.notebook, bg=BG_APP)
 
         self.notebook.add(self.tab1, text="  1. Scan Awal & Batch (500/200)  ")
         self.notebook.add(self.tab2, text="  2. Gabung & Validasi (FIX DATA)  ")
-        self.notebook.add(self.tab3, text="  3. Ringkasan & Log Anomali  ")
-        self.notebook.add(self.tab4, text="  4. Pengaturan  ")
+        self.notebook.add(self.tab_status, text="  3. Pemilahan Status / DP Scan  ")
+        self.notebook.add(self.tab3, text="  4. Ringkasan & Log Anomali  ")
+        self.notebook.add(self.tab4, text="  5. Pengaturan  ")
 
         self._build_tab1()
         self._build_tab2()
+        self._build_tab_status()
         self._build_tab3()
         self._build_tab4()
 
@@ -323,6 +342,21 @@ class JnTAutoDataApp(tk.Tk):
                 return
 
             current_tab = self.notebook.index(self.notebook.select())
+
+            # Auto-detect 'Pencarian Status Ter-update' files dropped anywhere -> Tab 3 Pemilahan Status
+            status_files = [f for f in files if detect_status_update_file(f)]
+            other_files = [f for f in files if f not in status_files]
+            if status_files:
+                self.notebook.select(2)
+                self._load_status_update_files(status_files, append=(current_tab == 2 and bool(self.status_files_list)))
+                if len(other_files) == 1:
+                    self._load_status_fix_file(other_files[0])
+                return
+
+            # If currently on Tab 3 (Pemilahan Status) and user drops a FIX DATA workbook
+            if current_tab == 2:
+                self._load_status_fix_file(files[0])
+                return
 
             # Smart auto-detect if user drops raw Delivery/Sampai files on another tab
             if current_tab == 0 and len(files) == 1:
@@ -587,8 +621,12 @@ class JnTAutoDataApp(tk.Tk):
         # Bottom action bar for Stage 1
         s1_bottom = tk.Frame(right_card, bg=BG_CARD)
         s1_bottom.pack(fill="x", padx=12, pady=(4, 12))
+        self.btn_s1_preview = self._make_button(
+            s1_bottom, "👁 Preview di Excel", self._preview_stage1_excel, bg="#7C3AED"
+        )
+        self.btn_s1_preview.pack(side="left", padx=(0, 8))
         self.btn_s1_export = self._make_button(
-            s1_bottom, "Export Daftar Batch (.xlsx)", self._export_stage1_excel, bg=SUCCESS
+            s1_bottom, "💾 Export Daftar Batch (.xlsx)", self._export_stage1_excel, bg=SUCCESS
         )
         self.btn_s1_export.pack(side="left", padx=(0, 8))
         self.btn_s1_copy_all = self._make_button(
@@ -756,6 +794,8 @@ class JnTAutoDataApp(tk.Tk):
                     fg=TEXT_MUTED,
                     font=("Segoe UI", 9, "italic"),
                 )
+        if hasattr(self, "lbl_st_fix_src"):
+            self._recompute_status_sort()
 
     def _refresh_excl_sheet_options(self):
         opts = ["(Tidak Ada)"]
@@ -1152,6 +1192,18 @@ class JnTAutoDataApp(tk.Tk):
         self.update()
         self._set_status(f"Semua {len(items)} resi valid disalin ke clipboard.", 100)
 
+    def _preview_stage1_excel(self):
+        if not self.stage1_result or not self.stage1_result.valid_waybills:
+            messagebox.showinfo("Belum Ada Data", "Proses data Tahap 1 terlebih dahulu.")
+            return
+        try:
+            tmp_path = create_temp_preview_path("PREVIEW_BATCH_TAHAP1")
+            export_stage1_batches_excel(self.stage1_result, tmp_path)
+            os.startfile(tmp_path)
+            self._set_status(f"Membuka preview langsung di Excel: {os.path.basename(tmp_path)}", 100)
+        except Exception as exc:
+            messagebox.showerror("Gagal Preview Excel", str(exc))
+
     def _export_stage1_excel(self):
         if not self.stage1_result or not self.stage1_result.valid_waybills:
             messagebox.showinfo("Belum Ada Data", "Proses data Tahap 1 terlebih dahulu.")
@@ -1298,14 +1350,19 @@ class JnTAutoDataApp(tk.Tk):
         act_bar.pack(fill="x", padx=12, pady=(2, 12))
 
         self.btn_run_s2 = self._make_button(
-            act_bar, "▶  Proses Gabung & Validasi", self._run_stage2_async, bg=PRIMARY, padx=18, pady=9, font_size=10
+            act_bar, "▶  Proses Gabung & Validasi", self._run_stage2_async, bg=PRIMARY, padx=16, pady=9, font_size=10
         )
-        self.btn_run_s2.pack(side="left", padx=(0, 10))
+        self.btn_run_s2.pack(side="left", padx=(0, 8))
+
+        self.btn_preview_s2 = self._make_button(
+            act_bar, "👁  Preview Langsung di Excel", self._preview_stage2_excel, bg="#7C3AED", padx=16, pady=9, font_size=10
+        )
+        self.btn_preview_s2.pack(side="left", padx=(0, 8))
 
         self.btn_export_s2 = self._make_button(
-            act_bar, "💾  Export Excel Multi-Sheet (.xlsx)", self._export_stage2_excel, bg=SUCCESS, padx=18, pady=9, font_size=10
+            act_bar, "💾  Export Excel (.xlsx)", self._export_stage2_excel, bg=SUCCESS, padx=16, pady=9, font_size=10
         )
-        self.btn_export_s2.pack(side="left", padx=(0, 10))
+        self.btn_export_s2.pack(side="left", padx=(0, 8))
 
         self.var_open_after = tk.BooleanVar(value=True)
         tk.Checkbutton(
@@ -1502,6 +1559,8 @@ class JnTAutoDataApp(tk.Tk):
         self.stage2_result = res
         self._refresh_preview_table()
         self._refresh_dashboard_tab()
+        if self.status_records_map:
+            self._recompute_status_sort()
 
         s = res.summary
         self._set_status(
@@ -1532,7 +1591,7 @@ class JnTAutoDataApp(tk.Tk):
             f"• Belum Scan Sampai: {_fmt_num(s['belum_scan'])}\n"
             f"• Duplikat raw dibersihkan: {_fmt_num(s['delivery_dups_removed'] + s['sampai_dups_removed'])}\n"
             f"• Total catatan Log Anomali: {_fmt_num(s['total_anomalies'])}\n\n"
-            f"Cek Tab 3 untuk Ringkasan lengkap atau klik 'Export Excel Multi-Sheet'.",
+            f"Cek Tab 4 untuk Ringkasan lengkap, klik '👁 Preview Langsung di Excel', atau 'Export Excel'.",
         )
 
     def _on_stage2_error(self, exc: Exception):
@@ -1583,6 +1642,20 @@ class JnTAutoDataApp(tk.Tk):
 
         self.lbl_prev_count.config(text=f"Menampilkan {_fmt_num(shown)} dari {_fmt_num(len(self.stage2_result.fix_rows))} baris")
 
+    def _preview_stage2_excel(self):
+        if not self.stage2_result or not self.stage2_result.fix_rows:
+            messagebox.showwarning("Belum Ada Hasil", "Jalankan 'Proses Gabung & Validasi' terlebih dahulu.")
+            return
+        try:
+            self._set_status("Menyiapkan preview langsung di Microsoft Excel...", 60)
+            tmp_path = create_temp_preview_path("PREVIEW_FIX_DATA")
+            export_stage2_excel(self.stage2_result, tmp_path, self.config_data)
+            os.startfile(tmp_path)
+            self._set_status(f"Preview Excel dibuka langsung: {os.path.basename(tmp_path)}", 100)
+        except Exception as exc:
+            self._set_status("Gagal membuka preview Excel.", 0)
+            messagebox.showerror("Gagal Preview Excel", str(exc))
+
     def _export_stage2_excel(self):
         if not self.stage2_result or not self.stage2_result.fix_rows:
             messagebox.showwarning("Belum Ada Hasil", "Jalankan 'Proses Gabung & Validasi' terlebih dahulu.")
@@ -1621,7 +1694,570 @@ class JnTAutoDataApp(tk.Tk):
             messagebox.showerror("Gagal Export", str(exc))
 
     # =========================================================================
-    # TAB 3: RINGKASAN & LOG ANOMALI
+    # TAB 3 (NEW): PEMILAHAN STATUS TER-UPDATE (DP SCAN / STATION SCAN + FIX DATA)
+    # =========================================================================
+    def _build_tab_status(self):
+        top = tk.Frame(self.tab_status, bg=BG_CARD, highlightbackground=BORDER_CARD, highlightthickness=1)
+        top.pack(fill="x", pady=(8, 8))
+
+        # Row 1: Drop / File Picker for Status Ter-update + FIX DATA source
+        drop_bar = tk.Frame(top, bg=BG_DROP, highlightbackground=BORDER_DROP, highlightthickness=1)
+        drop_bar.pack(fill="x", padx=12, pady=(10, 8))
+
+        ltxt = tk.Frame(drop_bar, bg=BG_DROP)
+        ltxt.pack(side="left", padx=12, pady=8, fill="x", expand=True)
+        tk.Label(
+            ltxt,
+            text="Tahap 3: Pemilahan Status Ter-update (Resi + Station Scan / DP Scan + Alasan & Keterangan FIX DATA)",
+            bg=BG_DROP,
+            fg=TEXT_DARK,
+            font=("Segoe UI", 10, "bold"),
+            anchor="w",
+        ).pack(fill="x")
+        self.lbl_st_files = tk.Label(
+            ltxt,
+            text="Tarik & lepas file 'Pencarian Status Ter-update' ke sini (atau pilih file). Otomatis dicocokkan dengan FIX DATA.",
+            bg=BG_DROP,
+            fg=TEXT_MUTED,
+            font=("Segoe UI", 9),
+            anchor="w",
+        )
+        self.lbl_st_files.pack(fill="x", pady=(2, 0))
+
+        rbtns = tk.Frame(drop_bar, bg=BG_DROP)
+        rbtns.pack(side="right", padx=12, pady=8)
+        self._make_button(rbtns, "+ File Status Ter-update", self._browse_status_files, bg=PRIMARY, padx=11).pack(side="left", padx=3)
+        self._make_button(rbtns, "📂 Pilih File FIX DATA", self._browse_status_fix_file, bg="#0284C7", padx=11).pack(side="left", padx=3)
+        self._make_button(rbtns, "Bersihkan", self._clear_status_tab, bg="#64748B", padx=9).pack(side="left", padx=3)
+
+        # Row 2: FIX DATA Source status strip
+        src_bar = tk.Frame(top, bg="#F8FAFC", highlightbackground="#E2E8F0", highlightthickness=1)
+        src_bar.pack(fill="x", padx=12, pady=(0, 8))
+
+        tk.Label(src_bar, text="Sumber FIX DATA:", bg="#F8FAFC", fg=TEXT_DARK, font=("Segoe UI", 8, "bold")).pack(side="left", padx=(10, 6), pady=5)
+        self.var_st_fix_mode = tk.StringVar(value="auto")
+        for val, lbl in [
+            ("auto", "Otomatis (Hasil Tahap 2 / DATA FIKS Aktif)"),
+            ("custom", "File FIX DATA Khusus Tab 3"),
+        ]:
+            tk.Radiobutton(
+                src_bar,
+                text=lbl,
+                variable=self.var_st_fix_mode,
+                value=val,
+                command=self._recompute_status_sort,
+                bg="#F8FAFC",
+                fg=TEXT_DARK,
+                activebackground="#F8FAFC",
+                font=("Segoe UI", 8),
+            ).pack(side="left", padx=(0, 8))
+
+        self.lbl_st_fix_src = tk.Label(
+            src_bar,
+            text="Belum ada sumber FIX DATA",
+            bg="#F8FAFC",
+            fg=PURPLE,
+            font=("Segoe UI", 8, "bold"),
+        )
+        self.lbl_st_fix_src.pack(side="right", padx=10)
+
+        # Row 3: Multi-Checklist Filter & Sort Bar
+        fbar = tk.Frame(top, bg=BG_CARD)
+        fbar.pack(fill="x", padx=12, pady=(0, 10))
+
+        self.btn_flt_station = self._make_filter_btn(fbar, "Station Scan: Semua ▾", lambda: self._open_status_filter_popup("station"))
+        self.btn_flt_station.pack(side="left", padx=(0, 6))
+
+        self.btn_flt_jenis = self._make_filter_btn(fbar, "Jenis Scan: Semua ▾", lambda: self._open_status_filter_popup("jenis"))
+        self.btn_flt_jenis.pack(side="left", padx=(0, 6))
+
+        self.btn_flt_alasan = self._make_filter_btn(fbar, "Alasan Bermasalah: Semua ▾", lambda: self._open_status_filter_popup("alasan"))
+        self.btn_flt_alasan.pack(side="left", padx=(0, 6))
+
+        self.btn_flt_ket = self._make_filter_btn(fbar, "Keterangan FIX: Semua ▾", lambda: self._open_status_filter_popup("ket"))
+        self.btn_flt_ket.pack(side="left", padx=(0, 8))
+
+        tk.Label(fbar, text="Urut:", bg=BG_CARD, fg=TEXT_MUTED, font=("Segoe UI", 8)).pack(side="left", padx=(2, 3))
+        self.var_st_sort = tk.StringVar(value="Station → Keterangan")
+        cmb_sort = ttk.Combobox(
+            fbar,
+            textvariable=self.var_st_sort,
+            values=[
+                "Station → Keterangan",
+                "Keterangan → Station",
+                "Alasan → Station",
+                "Waktu Scan Terbaru",
+                "STUCK Terlama",
+                "No. Waybill",
+            ],
+            width=20,
+            state="readonly",
+        )
+        cmb_sort.pack(side="left", padx=(0, 6))
+        cmb_sort.bind("<<ComboboxSelected>>", lambda _e: self._apply_status_filters())
+
+        self.var_st_search = tk.StringVar(value="")
+        ent_st_q = ttk.Entry(fbar, textvariable=self.var_st_search, width=18)
+        ent_st_q.pack(side="left", padx=(0, 6))
+        ent_st_q.bind("<KeyRelease>", lambda _e: self._apply_status_filters())
+
+        self._make_button(fbar, "↺ Reset", self._reset_status_filters, bg="#64748B", padx=8, pady=4, font_size=8).pack(side="left")
+
+        # Main Preview + KPI Card
+        main_card = tk.Frame(self.tab_status, bg=BG_CARD, highlightbackground=BORDER_CARD, highlightthickness=1)
+        main_card.pack(fill="both", expand=True)
+
+        # Mini KPI Strip
+        st_kpi_bar = tk.Frame(main_card, bg="#F8FAFC", highlightbackground="#E2E8F0", highlightthickness=1)
+        st_kpi_bar.pack(fill="x", padx=12, pady=(10, 6))
+        self.lbl_st_kpi = tk.Label(
+            st_kpi_bar,
+            text="Belum ada data. Drop atau pilih file 'Pencarian Status Ter-update' untuk memulai pemilahan.",
+            bg="#F8FAFC",
+            fg=TEXT_DARK,
+            font=("Segoe UI", 9, "bold"),
+            anchor="w",
+            padx=10,
+            pady=6,
+        )
+        self.lbl_st_kpi.pack(fill="x")
+
+        # Treeview
+        tw = tk.Frame(main_card, bg=BG_CARD)
+        tw.pack(fill="both", expand=True, padx=12, pady=(0, 8))
+
+        scols = ("wb", "station", "jenis", "waktu", "alasan", "sprinter", "stuck", "ket", "cocok")
+        self.tree_status = ttk.Treeview(tw, columns=scols, show="headings")
+        for cid, txt, w, anc in [
+            ("wb", "No. Waybill", 130, "w"),
+            ("station", "Station Scan (DP)", 135, "w"),
+            ("jenis", "Jenis Scan", 155, "w"),
+            ("waktu", "Waktu Scan", 135, "center"),
+            ("alasan", "Alasan Paket Bermasalah", 215, "w"),
+            ("sprinter", "Sprinter Delivery", 145, "w"),
+            ("stuck", "STUCK", 55, "center"),
+            ("ket", "Keterangan FIX DATA", 195, "w"),
+            ("cocok", "Status Cocok", 115, "center"),
+        ]:
+            self.tree_status.heading(cid, text=txt)
+            self.tree_status.column(cid, width=w, anchor=anc)
+
+        self.tree_status.tag_configure("matched", background="#FFFFFF", foreground=TEXT_DARK)
+        self.tree_status.tag_configure("unmatched", background="#FEF2F2", foreground="#991B1B")
+
+        sb_sy = ttk.Scrollbar(tw, orient="vertical", command=self.tree_status.yview)
+        sb_sx = ttk.Scrollbar(tw, orient="horizontal", command=self.tree_status.xview)
+        self.tree_status.configure(yscrollcommand=sb_sy.set, xscrollcommand=sb_sx.set)
+        self.tree_status.grid(row=0, column=0, sticky="nsew")
+        sb_sy.grid(row=0, column=1, sticky="ns")
+        sb_sx.grid(row=1, column=0, sticky="ew")
+        tw.grid_rowconfigure(0, weight=1)
+        tw.grid_columnconfigure(0, weight=1)
+
+        # Bottom Action Bar (Mode Output + Preview Langsung di Excel + Export + Copy Resi)
+        bot = tk.Frame(main_card, bg=BG_CARD)
+        bot.pack(fill="x", padx=12, pady=(2, 12))
+
+        tk.Label(bot, text="Format Excel:", bg=BG_CARD, fg=TEXT_MUTED, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 6))
+        self.var_st_export_mode = tk.StringVar(value="Pisah Sheet per Station Scan")
+        ttk.Combobox(
+            bot,
+            textvariable=self.var_st_export_mode,
+            values=[
+                "1 Sheet (Sesuai Filter Aktif)",
+                "Pisah Sheet per Station Scan",
+                "Pisah Sheet per Keterangan FIX DATA",
+            ],
+            width=30,
+            state="readonly",
+        ).pack(side="left", padx=(0, 10))
+
+        self._make_button(bot, "👁  Preview Langsung di Excel", self._preview_status_excel, bg="#7C3AED", padx=14, pady=8, font_size=9).pack(side="left", padx=(0, 8))
+        self._make_button(bot, "💾  Export Excel (.xlsx)", self._export_status_excel, bg=SUCCESS, padx=14, pady=8, font_size=9).pack(side="left", padx=(0, 8))
+        self._make_button(bot, "📋 Copy Resi Hasil Filter", self._copy_status_waybills, bg="#0284C7", padx=12, pady=8, font_size=9).pack(side="left")
+
+    def _make_filter_btn(self, parent, text: str, command) -> tk.Button:
+        return tk.Button(
+            parent,
+            text=text,
+            command=command,
+            bg="#FFFFFF",
+            fg=TEXT_DARK,
+            activebackground="#EFF6FF",
+            activeforeground=TEXT_DARK,
+            relief="solid",
+            bd=1,
+            cursor="hand2",
+            font=("Segoe UI", 8, "bold"),
+            padx=8,
+            pady=4,
+        )
+
+    def _browse_status_files(self):
+        fps = filedialog.askopenfilenames(
+            title="Pilih File Excel 'Pencarian Status Ter-update'",
+            filetypes=[("Excel / CSV", "*.xlsx *.csv"), ("Semua File", "*.*")],
+        )
+        if fps:
+            self._load_status_update_files(list(fps), append=False)
+
+    def _load_status_update_files(self, paths: List[str], append: bool = False):
+        try:
+            if append:
+                existing = {p.lower() for p in self.status_files_list}
+                for p in paths:
+                    if p.lower() not in existing:
+                        self.status_files_list.append(p)
+            else:
+                self.status_files_list = list(paths)
+
+            self._set_status(f"Membaca {len(self.status_files_list)} file Status Ter-update...", 40)
+            loaded_meta, records = load_status_update_files(self.status_files_list, self.config_data)
+            if not records:
+                messagebox.showwarning(
+                    "Format Tidak Cocok",
+                    "Tidak ditemukan header 'No. Waybill' + 'Station Scan / Jenis Scan' pada file yang dipilih.",
+                )
+                return
+
+            self.status_loaded_meta = loaded_meta
+            self.status_records_map = records
+            # Reset active filters when loading fresh status file
+            self.status_filter_station = None
+            self.status_filter_jenis = None
+            self.status_filter_alasan = None
+            self.status_filter_ket = None
+
+            names_txt = ", ".join(f"{n} ({_fmt_num(c)})" for n, c in loaded_meta)
+            self.lbl_st_files.config(text=f"File Status aktif ({_fmt_num(len(records))} resi unik): {names_txt}")
+            self._recompute_status_sort()
+            self._set_status(f"Pemilahan Status siap: {_fmt_num(len(records))} resi dimuat.", 100)
+        except Exception as exc:
+            self._set_status("Gagal membaca file Status Ter-update.", 0)
+            messagebox.showerror("Error Membaca Status Ter-update", str(exc))
+
+    def _browse_status_fix_file(self):
+        fp = filedialog.askopenfilename(
+            title="Pilih File Excel FIX DATA / DATA FIKS",
+            filetypes=[("Excel / CSV", "*.xlsx *.csv"), ("Semua File", "*.*")],
+        )
+        if fp:
+            self._load_status_fix_file(fp)
+
+    def _load_status_fix_file(self, fp: str):
+        chosen_sheet = None
+        if fp.lower().endswith(".xlsx"):
+            sheets = list_excel_sheets(fp)
+            if len(sheets) > 1:
+                chosen_sheet = self._prompt_single_sheet(fp, sheets)
+                if chosen_sheet is None:
+                    return
+            elif sheets:
+                chosen_sheet = sheets[0]
+        try:
+            self._set_status(f"Memuat FIX DATA untuk Pemilahan Status: {os.path.basename(fp)}...", 40)
+            self.status_custom_fix_data = load_existing_fix_data(fp, self.config_data, sheet_name=chosen_sheet)
+            self.var_st_fix_mode.set("custom")
+            self._recompute_status_sort()
+            self._set_status(
+                f"FIX DATA dimuat untuk Pemilahan Status: {_fmt_num(len(self.status_custom_fix_data.waybills))} resi.",
+                100,
+            )
+        except Exception as exc:
+            messagebox.showerror("Gagal Memuat FIX DATA", str(exc))
+
+    def _get_active_status_fix_map(self):
+        mode = self.var_st_fix_mode.get()
+        if mode == "custom" and self.status_custom_fix_data is not None:
+            return self.status_custom_fix_data.records, self.status_custom_fix_data.source_label
+        # Auto mode: prefer Tab 2 result, fallback to existing DATA FIKS loaded in Tab 1/2, fallback to custom
+        if self.stage2_result and self.stage2_result.fix_rows:
+            mp = {r["No. Waybill"]: r for r in self.stage2_result.fix_rows}
+            return mp, f"Hasil Tahap 2 ({_fmt_num(len(mp))} resi)"
+        if self.existing_fix_data and self.existing_fix_data.records:
+            return self.existing_fix_data.records, f"{self.existing_fix_data.source_label} ({_fmt_num(len(self.existing_fix_data.records))} resi)"
+        if self.status_custom_fix_data and self.status_custom_fix_data.records:
+            return self.status_custom_fix_data.records, self.status_custom_fix_data.source_label
+        return {}, "(Belum ada sumber FIX DATA — pilih file FIX DATA atau proses Tahap 2)"
+
+    def _recompute_status_sort(self):
+        fix_map, fix_lbl = self._get_active_status_fix_map()
+        if hasattr(self, "lbl_st_fix_src"):
+            self.lbl_st_fix_src.config(text=fix_lbl)
+        if not self.status_records_map:
+            return
+        self.status_result = process_status_sorting(
+            self.status_loaded_meta,
+            self.status_records_map,
+            fix_map,
+            fix_lbl,
+            self.config_data,
+        )
+        self._apply_status_filters()
+
+    def _open_status_filter_popup(self, kind: str):
+        if not self.status_result or not self.status_result.rows:
+            messagebox.showinfo("Belum Ada Data", "Muat file 'Pencarian Status Ter-update' terlebih dahulu.")
+            return
+
+        cfg_map = {
+            "station": ("Filter Station Scan (DP Scan)", self.status_result.station_counts, "status_filter_station"),
+            "jenis": ("Filter Jenis Scan", self.status_result.jenis_scan_counts, "status_filter_jenis"),
+            "alasan": ("Filter Alasan Paket Bermasalah", self.status_result.alasan_counts, "status_filter_alasan"),
+            "ket": ("Filter Keterangan FIX DATA", self.status_result.keterangan_counts, "status_filter_ket"),
+        }
+        title, counts_dict, attr_name = cfg_map[kind]
+        options = list(counts_dict.items())
+        cur_sel = getattr(self, attr_name)
+
+        pop = tk.Toplevel(self)
+        pop.title(title)
+        pop.configure(bg=BG_CARD)
+        pop.resizable(False, False)
+        pop.transient(self)
+        pop.grab_set()
+
+        list_h = min(280, max(100, len(options) * 28 + 12))
+        pop.geometry(f"390x{list_h + 125}")
+
+        tk.Label(pop, text=title, bg=BG_CARD, fg=TEXT_DARK, font=("Segoe UI", 10, "bold")).pack(anchor="w", padx=14, pady=(12, 6))
+
+        vars_map = {}
+        qbar = tk.Frame(pop, bg=BG_CARD)
+        qbar.pack(fill="x", padx=14, pady=(0, 6))
+        self._make_button(qbar, "✓ Pilih Semua", lambda: [v.set(True) for v in vars_map.values()], bg="#E2E8F0", fg=TEXT_DARK, padx=8, pady=3, font_size=8).pack(side="left", padx=(0, 6))
+        self._make_button(qbar, "✕ Kosongkan", lambda: [v.set(False) for v in vars_map.values()], bg="#E2E8F0", fg=TEXT_DARK, padx=8, pady=3, font_size=8).pack(side="left")
+
+        outer = tk.Frame(pop, bg="#F8FAFC", highlightbackground=BORDER_CARD, highlightthickness=1)
+        outer.pack(fill="both", expand=True, padx=14, pady=(0, 10))
+        cvs = tk.Canvas(outer, bg="#F8FAFC", highlightthickness=0, height=list_h)
+        sb = ttk.Scrollbar(outer, orient="vertical", command=cvs.yview)
+        inner = tk.Frame(cvs, bg="#F8FAFC")
+        inner.bind("<Configure>", lambda _e: cvs.configure(scrollregion=cvs.bbox("all")))
+        cvs.create_window((0, 0), window=inner, anchor="nw")
+        cvs.configure(yscrollcommand=sb.set)
+        cvs.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+        for val, cnt in options:
+            checked = True if cur_sel is None else (val in cur_sel)
+            var = tk.BooleanVar(value=checked)
+            vars_map[val] = var
+            tk.Checkbutton(
+                inner,
+                text=f"{val}  ({_fmt_num(cnt)})",
+                variable=var,
+                bg="#F8FAFC",
+                fg=TEXT_DARK,
+                activebackground="#EFF6FF",
+                font=("Segoe UI", 9),
+                anchor="w",
+                padx=8,
+                pady=2,
+            ).pack(fill="x", anchor="w")
+
+        def apply():
+            picked = {val for val, var in vars_map.items() if var.get()}
+            if not picked:
+                messagebox.showwarning("Kosong", "Pilih minimal 1 item filter.", parent=pop)
+                return
+            setattr(self, attr_name, None if len(picked) == len(vars_map) else picked)
+            pop.destroy()
+            self._apply_status_filters()
+
+        fbar = tk.Frame(pop, bg=BG_CARD)
+        fbar.pack(fill="x", padx=14, pady=(0, 12))
+        self._make_button(fbar, "✓ Terapkan Filter", apply, bg=PRIMARY, padx=12, pady=6).pack(side="right")
+        self._make_button(fbar, "Batal", pop.destroy, bg="#64748B", padx=12, pady=6).pack(side="right", padx=(0, 8))
+
+    def _update_status_filter_buttons(self):
+        def _lbl(base: str, sel: Optional[set]) -> str:
+            if sel is None:
+                return f"{base}: Semua ▾"
+            if len(sel) == 1:
+                v = next(iter(sel))
+                v_short = v if len(v) <= 14 else v[:12] + "…"
+                return f"{base}: {v_short} ▾"
+            return f"{base} ({len(sel)} dipilih) ▾"
+
+        self.btn_flt_station.config(
+            text=_lbl("Station Scan", self.status_filter_station),
+            bg="#DBEAFE" if self.status_filter_station is not None else "#FFFFFF",
+        )
+        self.btn_flt_jenis.config(
+            text=_lbl("Jenis Scan", self.status_filter_jenis),
+            bg="#DBEAFE" if self.status_filter_jenis is not None else "#FFFFFF",
+        )
+        self.btn_flt_alasan.config(
+            text=_lbl("Alasan", self.status_filter_alasan),
+            bg="#DBEAFE" if self.status_filter_alasan is not None else "#FFFFFF",
+        )
+        self.btn_flt_ket.config(
+            text=_lbl("Keterangan FIX", self.status_filter_ket),
+            bg="#DBEAFE" if self.status_filter_ket is not None else "#FFFFFF",
+        )
+
+    def _reset_status_filters(self):
+        self.status_filter_station = None
+        self.status_filter_jenis = None
+        self.status_filter_alasan = None
+        self.status_filter_ket = None
+        self.var_st_search.set("")
+        self.var_st_sort.set("Station → Keterangan")
+        self._apply_status_filters()
+
+    def _apply_status_filters(self):
+        self._update_status_filter_buttons()
+        for item in self.tree_status.get_children():
+            self.tree_status.delete(item)
+        if not self.status_result:
+            self.status_filtered_rows = []
+            return
+
+        q = self.var_st_search.get().strip().lower()
+        rows = []
+        for r in self.status_result.rows:
+            if self.status_filter_station is not None and r["Station Scan"] not in self.status_filter_station:
+                continue
+            if self.status_filter_jenis is not None and r["Jenis Scan"] not in self.status_filter_jenis:
+                continue
+            if self.status_filter_alasan is not None and r["Alasan Paket Bermasalah"] not in self.status_filter_alasan:
+                continue
+            if self.status_filter_ket is not None and r["Keterangan FIX DATA"] not in self.status_filter_ket:
+                continue
+            if q:
+                hay = f"{r['No. Waybill']} {r['Station Scan']} {r['Jenis Scan']} {r['Alasan Paket Bermasalah']} {r['Sprinter Delivery']} {r['Keterangan FIX DATA']}".lower()
+                if q not in hay:
+                    continue
+            rows.append(r)
+
+        sort_mode = self.var_st_sort.get()
+        if sort_mode == "Station → Keterangan":
+            rows.sort(key=lambda r: (r["Station Scan"], r["Keterangan FIX DATA"], r["No. Waybill"]))
+        elif sort_mode == "Keterangan → Station":
+            rows.sort(key=lambda r: (r["Keterangan FIX DATA"], r["Station Scan"], r["No. Waybill"]))
+        elif sort_mode == "Alasan → Station":
+            rows.sort(key=lambda r: (r["Alasan Paket Bermasalah"], r["Station Scan"], r["No. Waybill"]))
+        elif sort_mode == "Waktu Scan Terbaru":
+            rows.sort(key=lambda r: (r["Waktu Scan"] or datetime.datetime.min), reverse=True)
+        elif sort_mode == "STUCK Terlama":
+            rows.sort(key=lambda r: (r["STUCK"] if r["STUCK"] is not None else -1), reverse=True)
+        else:
+            rows.sort(key=lambda r: r["No. Waybill"])
+
+        self.status_filtered_rows = rows
+
+        from collections import Counter
+        st_sub = Counter(r["Station Scan"] for r in rows)
+        top_st = " | ".join(f"{k}: {_fmt_num(v)}" for k, v in st_sub.most_common(4))
+        matched_sub = sum(1 for r in rows if r["Status Cocok"] == "Cocok FIX DATA")
+        self.lbl_st_kpi.config(
+            text=f"Ditampilkan: {_fmt_num(len(rows))} / {_fmt_num(len(self.status_result.rows))} resi   •   "
+            f"Cocok FIX DATA: {_fmt_num(matched_sub)}   •   {top_st}"
+        )
+
+        for r in rows:
+            dt_txt = r["Waktu Scan"].strftime("%Y-%m-%d %H:%M") if r["Waktu Scan"] else ""
+            stk_txt = str(r["STUCK"]) if r["STUCK"] is not None else "-"
+            tag = "matched" if r["Status Cocok"] == "Cocok FIX DATA" else "unmatched"
+            self.tree_status.insert(
+                "",
+                "end",
+                values=(
+                    r["No. Waybill"],
+                    r["Station Scan"],
+                    r["Jenis Scan"],
+                    dt_txt,
+                    r["Alasan Paket Bermasalah"],
+                    r["Sprinter Delivery"],
+                    stk_txt,
+                    r["Keterangan FIX DATA"],
+                    r["Status Cocok"],
+                ),
+                tags=(tag,),
+            )
+
+    def _get_status_export_mode_key(self) -> str:
+        val = self.var_st_export_mode.get()
+        if "Station Scan" in val:
+            return "split_station"
+        if "Keterangan" in val:
+            return "split_keterangan"
+        return "filtered_single"
+
+    def _preview_status_excel(self):
+        if not self.status_filtered_rows:
+            messagebox.showwarning("Belum Ada Data", "Muat file Status Ter-update atau longgarkan filter terlebih dahulu.")
+            return
+        try:
+            mode_key = self._get_status_export_mode_key()
+            tmp_path = create_temp_preview_path("PREVIEW_PEMILAHAN_STATUS")
+            src_info = f"FIX DATA: {self.status_result.fix_source_label}" if self.status_result else ""
+            export_status_sort_excel(self.status_filtered_rows, tmp_path, split_mode=mode_key, source_info=src_info)
+            os.startfile(tmp_path)
+            self._set_status(f"Membuka preview Pemilahan Status langsung di Excel ({len(self.status_filtered_rows)} resi).", 100)
+        except Exception as exc:
+            messagebox.showerror("Gagal Preview Excel", str(exc))
+
+    def _export_status_excel(self):
+        if not self.status_filtered_rows:
+            messagebox.showwarning("Belum Ada Data", "Muat file Status Ter-update atau longgarkan filter terlebih dahulu.")
+            return
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        init_dir = self.config_data.get("last_export_dir") or os.path.expanduser("~")
+        out_path = filedialog.asksaveasfilename(
+            title="Simpan Excel Hasil Pemilahan Status Ter-update",
+            initialdir=init_dir,
+            initialfile=f"PEMILAHAN_STATUS_DP_{stamp}.xlsx",
+            defaultextension=".xlsx",
+            filetypes=[("Excel Workbook", "*.xlsx")],
+        )
+        if not out_path:
+            return
+        try:
+            mode_key = self._get_status_export_mode_key()
+            src_info = f"FIX DATA: {self.status_result.fix_source_label}" if self.status_result else ""
+            export_status_sort_excel(self.status_filtered_rows, out_path, split_mode=mode_key, source_info=src_info)
+            self.config_data["last_export_dir"] = os.path.dirname(out_path)
+            save_config(self.config_data)
+            self._set_status(f"Hasil Pemilahan Status tersimpan: {out_path}", 100)
+            if messagebox.askyesno("Berhasil Disimpan", f"File berhasil disimpan:\n{out_path}\n\nBuka file di Excel sekarang?"):
+                os.startfile(out_path)
+        except Exception as exc:
+            messagebox.showerror("Gagal Export", str(exc))
+
+    def _copy_status_waybills(self):
+        if not self.status_filtered_rows:
+            messagebox.showinfo("Kosong", "Tidak ada resi yang tampil untuk dicopy.")
+            return
+        wbs = [r["No. Waybill"] for r in self.status_filtered_rows]
+        self.clipboard_clear()
+        self.clipboard_append("\n".join(wbs))
+        self.update()
+        self._set_status(f"{_fmt_num(len(wbs))} resi hasil pemilahan disalin ke clipboard.", 100)
+
+    def _clear_status_tab(self):
+        self.status_files_list.clear()
+        self.status_loaded_meta = []
+        self.status_records_map = {}
+        self.status_custom_fix_data = None
+        self.status_result = None
+        self.status_filtered_rows = []
+        self.status_filter_station = None
+        self.status_filter_jenis = None
+        self.status_filter_alasan = None
+        self.status_filter_ket = None
+        self.lbl_st_files.config(
+            text="Tarik & lepas file 'Pencarian Status Ter-update' ke sini (atau pilih file). Otomatis dicocokkan dengan FIX DATA."
+        )
+        self.lbl_st_kpi.config(text="Belum ada data. Drop atau pilih file 'Pencarian Status Ter-update' untuk memulai pemilahan.")
+        self._update_status_filter_buttons()
+        for item in self.tree_status.get_children():
+            self.tree_status.delete(item)
+        self._set_status("Tab Pemilahan Status dibersihkan.", 0)
+
+    # =========================================================================
+    # TAB 4: RINGKASAN & LOG ANOMALI
     # =========================================================================
     def _build_tab3(self):
         # KPI Cards Strip
@@ -1638,6 +2274,7 @@ class JnTAutoDataApp(tk.Tk):
         # Action toolbar
         tb = tk.Frame(self.tab3, bg=BG_APP)
         tb.pack(fill="x", pady=(0, 6))
+        self._make_button(tb, "👁 Preview Langsung di Excel", self._preview_stage2_excel, bg="#7C3AED", padx=12).pack(side="left", padx=(0, 8))
         self._make_button(tb, "📋 Copy Ringkasan Laporan", self._copy_summary_text, bg="#0284C7", padx=12).pack(side="left", padx=(0, 8))
         self._make_button(tb, "💾 Export Excel Multi-Sheet (.xlsx)", self._export_stage2_excel, bg=SUCCESS, padx=12).pack(side="left")
         self.lbl_dash_meta = tk.Label(tb, text="Belum ada data diproses.", bg=BG_APP, fg=TEXT_MUTED, font=("Segoe UI", 9))

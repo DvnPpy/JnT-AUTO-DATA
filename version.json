@@ -1,8 +1,8 @@
 {
   "app_name": "JnT Auto Data",
-  "version": "1.1.0",
-  "release_date": "2026-12-14",
+  "version": "1.2.0",
+  "release_date": "2026-12-15",
   "download_url": "https://raw.githubusercontent.com/DvnPpy/JnT-AUTO-DATA/main/JnT%20Auto%20Data.exe",
-  "sha256": "0a907fe7d1458a6e84e951f6e79e97573277fc6f5a9e9af96cb459c2d1ac2ee1",
-  "notes": "Rilis v1.1.0: Fitur Pembanding DATA FIKS Sudah Ada di Tahap 1 (fokus tarik resi baru saja + KPI Sudah Ada & toggle Semua Resi), Mode Tahap 2 Gabung DATA FIKS Lama (keterangan manual tetap utuh) atau Export Hanya Data Baru, serta perbaikan baca kolom tanpa header di baris 1 (sheet SISA) & format jam bertitik."
+  "sha256": "2f0b15a8cd7f358e4145f7b82b268309539cb6f5f15a933eace263ecff327976",
+  "notes": "Rilis v1.2.0: Tombol Preview Langsung di Excel tanpa dialog Save As (Tahap 1, 2, 3, Ringkasan) + Tab baru 3. Pemilahan Status / DP Scan (gabung Pencarian Status Ter-update dengan FIX DATA, filter multi-ceklis Station Scan / Jenis Scan / Alasan / Keterangan, serta export 1 sheet atau pisah sheet per Station Scan / Keterangan + cross-tab RINGKASAN)."
 }

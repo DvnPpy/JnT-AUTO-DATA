@@ -7,6 +7,8 @@ import csv
 import datetime
 import os
 import re
+import tempfile
+import time
 import warnings
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
@@ -1563,3 +1565,415 @@ def export_stage1_batches_excel(res: Stage1Result, output_path: str) -> str:
 
     wb.save(output_path)
     return output_path
+
+
+# =============================================================================
+# STAGE 3: PEMILAHAN STATUS TER-UPDATE (DP SCAN / STATION SCAN + FIX DATA)
+# =============================================================================
+STATUS_SORT_COLS = [
+    "No. Waybill",
+    "Station Scan",
+    "Jenis Scan",
+    "Waktu Scan",
+    "Alasan Paket Bermasalah",
+    "Sprinter Delivery",
+    "STUCK",
+    "Keterangan FIX DATA",
+    "Status Cocok",
+]
+
+
+@dataclass
+class StatusSortResult:
+    status_files: List[Tuple[str, int]] = field(default_factory=list)
+    fix_source_label: str = ""
+    rows: List[Dict[str, Any]] = field(default_factory=list)
+    matched_count: int = 0
+    unmatched_count: int = 0
+    station_counts: Dict[str, int] = field(default_factory=dict)
+    jenis_scan_counts: Dict[str, int] = field(default_factory=dict)
+    alasan_counts: Dict[str, int] = field(default_factory=dict)
+    keterangan_counts: Dict[str, int] = field(default_factory=dict)
+    crosstab: Dict[Tuple[str, str], int] = field(default_factory=dict)
+    processed_at: datetime.datetime = field(default_factory=datetime.datetime.now)
+
+
+def find_status_header_row(rows: List[Tuple[Any, ...]]) -> Optional[int]:
+    """
+    Locate the real header row index (0-based) in 'Pencarian Status Ter-update' exports.
+    Those files often have Row 1 as a merged group header ('-', 'Scan Ter-update')
+    and Row 2 (index 1) as the real column headers ('No. Waybill', ..., 'Station Scan', 'Jenis Scan').
+    """
+    for idx, row in enumerate(rows[:6]):
+        norm = {_normalize_header(c) for c in row if c is not None and str(c).strip()}
+        has_wb = ("no. waybill" in norm) or ("no waybill" in norm)
+        has_station = ("station scan" in norm) or ("dp scan" in norm)
+        has_jenis = ("jenis scan" in norm) or ("waktu scan" in norm)
+        if has_wb and (has_station or has_jenis) and ("waktu sampai" not in norm):
+            return idx
+    return None
+
+
+def detect_status_update_file(path: str) -> bool:
+    """Return True if path is a 'Pencarian Status Ter-update' Excel/CSV file."""
+    try:
+        if path.lower().endswith(".csv"):
+            rows = read_csv_rows(path)[:8]
+        else:
+            _, rows = read_excel_sheet_rows(path)
+            rows = rows[:8]
+        return find_status_header_row(rows) is not None
+    except Exception:
+        return False
+
+
+def load_status_update_files(
+    file_paths: List[str],
+    config: dict,
+) -> Tuple[List[Tuple[str, int]], Dict[str, Dict[str, Any]]]:
+    """
+    Load 1 or more 'Pencarian Status Ter-update' files and deduplicate by normalized
+    No. Waybill keeping the latest Waktu Scan.
+    """
+    paths = expand_input_paths(file_paths)
+    loaded_files: List[Tuple[str, int]] = []
+    best: Dict[str, Tuple[Dict[str, Any], Tuple]] = {}
+
+    for f_idx, fp in enumerate(paths):
+        fname = os.path.basename(fp)
+        if fp.lower().endswith(".csv"):
+            rows = read_csv_rows(fp)
+        else:
+            _, rows = read_excel_sheet_rows(fp)
+
+        hdr_idx = find_status_header_row(rows)
+        if hdr_idx is None:
+            continue
+
+        headers = list(rows[hdr_idx])
+        hmap = {_normalize_header(h): i for i, h in enumerate(headers) if h is not None and str(h).strip()}
+        data_rows = rows[hdr_idx + 1:]
+        cnt_in_file = 0
+
+        for r_idx, row in enumerate(data_rows, start=hdr_idx + 2):
+            if not any(c is not None and str(c).strip() != "" for c in row):
+                continue
+            wb_str = normalize_waybill(_get_col_value(row, hmap, "no. waybill", "no waybill"))
+            if not wb_str:
+                continue
+            cnt_in_file += 1
+            dt_scan = _parse_datetime(_get_col_value(row, hmap, "waktu scan"))
+            rec = {
+                "No. Waybill": wb_str,
+                "Station Scan": str(
+                    _get_col_value(row, hmap, "station scan", "dp scan") or ""
+                ).strip() or "(Kosong)",
+                "Jenis Scan": str(
+                    _get_col_value(row, hmap, "jenis scan") or ""
+                ).strip() or "(Kosong)",
+                "Waktu Scan": dt_scan,
+                "Discan Oleh": str(_get_col_value(row, hmap, "discan oleh") or "").strip(),
+                "Alasan Status File": str(
+                    _get_col_value(row, hmap, "alasan masalah/tinggal gudang", "alasan paket bermasalah") or ""
+                ).strip(),
+                "__source__": fname,
+            }
+            sort_key = (dt_scan or datetime.datetime.min, f_idx, r_idx)
+            if wb_str not in best or sort_key >= best[wb_str][1]:
+                best[wb_str] = (rec, sort_key)
+
+        loaded_files.append((fname, cnt_in_file))
+
+    records = {wb: pair[0] for wb, pair in best.items()}
+    return loaded_files, records
+
+
+def process_status_sorting(
+    status_files: List[Tuple[str, int]],
+    status_records: Dict[str, Dict[str, Any]],
+    fix_records_map: Dict[str, Dict[str, Any]],
+    fix_source_label: str,
+    config: dict,
+) -> StatusSortResult:
+    """
+    Join Pencarian Status Ter-update records (No. Waybill, Station Scan, Jenis Scan, Waktu Scan)
+    with FIX DATA (Alasan Paket Bermasalah, Sprinter Delivery, STUCK, Keterangan).
+    """
+    res = StatusSortResult(
+        status_files=list(status_files),
+        fix_source_label=fix_source_label or "(Belum ada FIX DATA)",
+    )
+    today = datetime.date.today()
+    safe_max = int(config.get("stuck_safe_max", 2))
+    warn_max = int(config.get("stuck_warn_max", 4))
+
+    st_cnt = Counter()
+    js_cnt = Counter()
+    al_cnt = Counter()
+    kt_cnt = Counter()
+    xtab = Counter()
+
+    for wb_str in sorted(status_records.keys()):
+        srec = status_records[wb_str]
+        frec = fix_records_map.get(wb_str)
+
+        if frec is not None:
+            res.matched_count += 1
+            alasan = str(frec.get("Alasan Paket Bermasalah") or srec.get("Alasan Status File") or "(Kosong)").strip()
+            sprinter = str(frec.get("Sprinter Delivery") or "").strip()
+            stuck_val = frec.get("STUCK")
+            if stuck_val is None and frec.get("SCAN SAMPAI") is not None:
+                dt_sc = frec["SCAN SAMPAI"]
+                if hasattr(dt_sc, "date"):
+                    stuck_val = (today - dt_sc.date()).days + 1
+            ket = str(frec.get("KETERANGAN") or frec.get("KETERANGAN_MANUAL") or "").strip()
+            if not ket:
+                if stuck_val is None:
+                    ket = "Belum Scan Sampai"
+                elif stuck_val <= safe_max:
+                    ket = "Aman"
+                elif stuck_val <= warn_max:
+                    ket = "Perhatian"
+                else:
+                    ket = "STUCK"
+            match_status = "Cocok FIX DATA"
+        else:
+            res.unmatched_count += 1
+            alasan = str(srec.get("Alasan Status File") or "(Tidak di FIX DATA)").strip()
+            sprinter = ""
+            stuck_val = None
+            ket = "(Tidak di FIX DATA)"
+            match_status = "Tidak Ada di FIX DATA"
+
+        station = srec["Station Scan"]
+        jenis = srec["Jenis Scan"]
+
+        row_out = {
+            "No. Waybill": wb_str,
+            "Station Scan": station,
+            "Jenis Scan": jenis,
+            "Waktu Scan": srec["Waktu Scan"],
+            "Alasan Paket Bermasalah": alasan,
+            "Sprinter Delivery": sprinter,
+            "STUCK": stuck_val,
+            "Keterangan FIX DATA": ket,
+            "Status Cocok": match_status,
+        }
+        res.rows.append(row_out)
+
+        st_cnt[station] += 1
+        js_cnt[jenis] += 1
+        al_cnt[alasan] += 1
+        kt_cnt[ket] += 1
+        xtab[(station, ket)] += 1
+
+    res.station_counts = dict(st_cnt.most_common())
+    res.jenis_scan_counts = dict(js_cnt.most_common())
+    res.alasan_counts = dict(al_cnt.most_common())
+    res.keterangan_counts = dict(kt_cnt.most_common())
+    res.crosstab = dict(xtab)
+    return res
+
+
+def _safe_excel_sheet_name(name: str, used_names: set) -> str:
+    """Sanitize a string into a valid unique Excel sheet name (<= 31 chars, no invalid chars)."""
+    cleaned = re.sub(r'[:\\/?*\[\]]+', "_", str(name or "KOSONG").strip())
+    cleaned = cleaned.strip("'") or "KOSONG"
+    base = cleaned[:31]
+    candidate = base
+    n = 2
+    while candidate.lower() in used_names:
+        suffix = f"_{n}"
+        candidate = base[: 31 - len(suffix)] + suffix
+        n += 1
+    used_names.add(candidate.lower())
+    return candidate
+
+
+def _write_status_table_sheet(ws, rows: List[Dict[str, Any]], fill_hex: str = "0F172A"):
+    thin = Side(style="thin", color="E5E7EB")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    body_font = Font(name="Calibri", size=10, color="111827")
+    zebra_fill = PatternFill("solid", fgColor="F8FAFC")
+
+    ws.append(STATUS_SORT_COLS)
+    _style_header_row(ws, 1, len(STATUS_SORT_COLS), fill_hex=fill_hex)
+
+    for idx, rec in enumerate(rows, start=2):
+        ws.append([rec.get(c, "") for c in STATUS_SORT_COLS])
+        is_zebra = (idx % 2 == 1)
+        for c_i in range(1, len(STATUS_SORT_COLS) + 1):
+            cell = ws.cell(row=idx, column=c_i)
+            cell.font = body_font
+            cell.border = border
+            if is_zebra:
+                cell.fill = zebra_fill
+        ws.cell(row=idx, column=1).number_format = "@"
+        ws.cell(row=idx, column=4).number_format = "yyyy-mm-dd hh:mm:ss"
+        ws.cell(row=idx, column=7).number_format = "0"
+        ws.cell(row=idx, column=7).alignment = Alignment(horizontal="center")
+        ws.cell(row=idx, column=9).alignment = Alignment(horizontal="center")
+
+    last_r = max(2, len(rows) + 1)
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = f"A1:{get_column_letter(len(STATUS_SORT_COLS))}{last_r}"
+    widths = {1: 18, 2: 20, 3: 24, 4: 21, 5: 36, 6: 24, 7: 10, 8: 30, 9: 22}
+    for ci, w in widths.items():
+        ws.column_dimensions[get_column_letter(ci)].width = w
+
+
+def export_status_sort_excel(
+    filtered_rows: List[Dict[str, Any]],
+    output_path: str,
+    split_mode: str = "filtered_single",
+    source_info: str = "",
+) -> str:
+    """
+    Export sorted/filtered Status Ter-update + FIX DATA results to Excel.
+    split_mode:
+      - 'filtered_single': Sheet 'HASIL PEMILAHAN' + Sheet 'RINGKASAN' (cross-tab)
+      - 'split_station':   Sheet 'RINGKASAN' + 1 sheet per Station Scan (e.g. PATIH_RUMBIH, SMQ_GATEWAY)
+      - 'split_keterangan':Sheet 'RINGKASAN' + 1 sheet per Keterangan FIX DATA
+    """
+    wb = openpyxl.Workbook()
+    used_names = set()
+
+    # Always create RINGKASAN cross-tab sheet
+    thin = Side(style="thin", color="E5E7EB")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    body_font = Font(name="Calibri", size=10, color="111827")
+    bold_font = Font(name="Calibri", size=10, bold=True, color="111827")
+
+    if split_mode == "filtered_single":
+        ws_data = wb.active
+        ws_data.title = _safe_excel_sheet_name("HASIL PEMILAHAN", used_names)
+        _write_status_table_sheet(ws_data, filtered_rows, fill_hex="0F172A")
+        ws_sum = wb.create_sheet(_safe_excel_sheet_name("RINGKASAN", used_names))
+    else:
+        ws_sum = wb.active
+        ws_sum.title = _safe_excel_sheet_name("RINGKASAN", used_names)
+
+    # Populate RINGKASAN cross-tab (Station Scan x Keterangan FIX DATA)
+    ws_sum.merge_cells("A1:E1")
+    ws_sum["A1"] = "RINGKASAN PEMILAHAN STATUS TER-UPDATE & FIX DATA"
+    ws_sum["A1"].font = Font(name="Calibri", size=13, bold=True, color="FFFFFF")
+    ws_sum["A1"].fill = PatternFill("solid", fgColor="0F172A")
+    ws_sum["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws_sum.row_dimensions[1].height = 30
+
+    ws_sum["A2"] = f"Total Data Hasil Filter: {len(filtered_rows):,} resi  |  {source_info}"
+    ws_sum["A2"].font = Font(name="Calibri", size=10, italic=True, color="475569")
+
+    # Cross-tab matrix: rows = Station Scan, cols = Keterangan FIX DATA
+    stations = sorted({r["Station Scan"] for r in filtered_rows})
+    kets = sorted({r["Keterangan FIX DATA"] for r in filtered_rows})
+    xtab = Counter((r["Station Scan"], r["Keterangan FIX DATA"]) for r in filtered_rows)
+
+    r_ptr = 4
+    hdr_matrix = ["Station Scan (DP Scan)"] + kets + ["TOTAL"]
+    for c_i, h in enumerate(hdr_matrix, start=1):
+        ws_sum.cell(row=r_ptr, column=c_i, value=h)
+    _style_header_row(ws_sum, r_ptr, len(hdr_matrix), fill_hex="1E3A5F")
+    r_ptr += 1
+
+    col_totals = Counter()
+    for st in stations:
+        ws_sum.cell(row=r_ptr, column=1, value=st).font = bold_font
+        ws_sum.cell(row=r_ptr, column=1).border = border
+        row_tot = 0
+        for k_i, k in enumerate(kets, start=2):
+            v = xtab[(st, k)]
+            row_tot += v
+            col_totals[k] += v
+            c = ws_sum.cell(row=r_ptr, column=k_i, value=v)
+            c.font = body_font
+            c.border = border
+            c.number_format = "#,##0"
+            c.alignment = Alignment(horizontal="right")
+        ct = ws_sum.cell(row=r_ptr, column=len(hdr_matrix), value=row_tot)
+        ct.font = bold_font
+        ct.border = border
+        ct.number_format = "#,##0"
+        ct.alignment = Alignment(horizontal="right")
+        r_ptr += 1
+
+    # Grand total row
+    ws_sum.cell(row=r_ptr, column=1, value="GRAND TOTAL").font = bold_font
+    ws_sum.cell(row=r_ptr, column=1).border = border
+    ws_sum.cell(row=r_ptr, column=1).fill = PatternFill("solid", fgColor="E2E8F0")
+    for k_i, k in enumerate(kets, start=2):
+        c = ws_sum.cell(row=r_ptr, column=k_i, value=col_totals[k])
+        c.font = bold_font
+        c.border = border
+        c.fill = PatternFill("solid", fgColor="E2E8F0")
+        c.number_format = "#,##0"
+        c.alignment = Alignment(horizontal="right")
+    cg = ws_sum.cell(row=r_ptr, column=len(hdr_matrix), value=len(filtered_rows))
+    cg.font = bold_font
+    cg.border = border
+    cg.fill = PatternFill("solid", fgColor="E2E8F0")
+    cg.number_format = "#,##0"
+    cg.alignment = Alignment(horizontal="right")
+
+    # Table 2: Breakdown per Jenis Scan
+    r_ptr += 2
+    ws_sum.cell(row=r_ptr, column=1, value="Station Scan")
+    ws_sum.cell(row=r_ptr, column=2, value="Jenis Scan")
+    ws_sum.cell(row=r_ptr, column=3, value="Jumlah Resi")
+    _style_header_row(ws_sum, r_ptr, 3, fill_hex="0F766E")
+    r_ptr += 1
+    st_js = Counter((r["Station Scan"], r["Jenis Scan"]) for r in filtered_rows)
+    for (st, js), cnt in st_js.most_common():
+        ws_sum.cell(row=r_ptr, column=1, value=st).font = body_font
+        ws_sum.cell(row=r_ptr, column=2, value=js).font = body_font
+        c3 = ws_sum.cell(row=r_ptr, column=3, value=cnt)
+        c3.font = bold_font
+        c3.number_format = "#,##0"
+        c3.alignment = Alignment(horizontal="right")
+        for ci in range(1, 4):
+            ws_sum.cell(row=r_ptr, column=ci).border = border
+        r_ptr += 1
+
+    _autofit_columns(ws_sum, min_width=16, max_width=36)
+
+    # Split sheets if requested
+    if split_mode == "split_station":
+        grouped = defaultdict(list)
+        for r in filtered_rows:
+            grouped[r["Station Scan"]].append(r)
+        for st_name, grp_rows in sorted(grouped.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            ws_s = wb.create_sheet(_safe_excel_sheet_name(st_name, used_names))
+            _write_status_table_sheet(ws_s, grp_rows, fill_hex="1E3A5F")
+    elif split_mode == "split_keterangan":
+        grouped = defaultdict(list)
+        for r in filtered_rows:
+            grouped[r["Keterangan FIX DATA"]].append(r)
+        for k_name, grp_rows in sorted(grouped.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            ws_k = wb.create_sheet(_safe_excel_sheet_name(k_name, used_names))
+            _write_status_table_sheet(ws_k, grp_rows, fill_hex="0F766E")
+
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+    wb.save(output_path)
+    return output_path
+
+
+def create_temp_preview_path(prefix: str = "PREVIEW") -> str:
+    """
+    Create a timestamped temporary .xlsx path inside %TEMP%\\JnTAutoData_preview
+    for 1-click direct Excel preview (auto-cleans preview files older than 24h).
+    """
+    preview_dir = os.path.join(tempfile.gettempdir(), "JnTAutoData_preview")
+    os.makedirs(preview_dir, exist_ok=True)
+    now = time.time()
+    try:
+        for fn in os.listdir(preview_dir):
+            fp = os.path.join(preview_dir, fn)
+            if os.path.isfile(fp) and (now - os.path.getmtime(fp)) > 86400:
+                try:
+                    os.remove(fp)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    return os.path.join(preview_dir, f"{prefix}_{stamp}.xlsx")

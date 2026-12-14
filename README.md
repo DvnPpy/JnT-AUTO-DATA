@@ -1,4 +1,4 @@
-# JnT Auto Data (v1.1.0)
+# JnT Auto Data (v1.2.0)
 
 Aplikasi desktop Windows (standalone `.exe`, tanpa browser & tanpa folder data wajib) untuk otomatisasi pembersihan scan awal, pemecahan batch per 500/200, serta penggabungan & validasi file raw **Monitor Delivery** dan **Monitor Sampai** menjadi laporan Excel multi-sheet siap pakai — lengkap dengan **Auto-Update otomatis dari GitHub**.
 
@@ -15,7 +15,15 @@ Aplikasi desktop Windows (standalone `.exe`, tanpa browser & tanpa folder data w
    - **2 Mode Output dengan `DATA FIKS` Lama:** pilih **Gabung `DATA FIKS` Lama + Baru** (seluruh keterangan manual lama seperti `TOLAK RETUR` / `TIDAK/BELUM RETUR` tetap utuh tidak tertimpa, sementara `SCAN SAMPAI` kosong tetap dilengkapi) atau **Export Hanya Data Baru** (siap copy-paste ke Excel lama).
    - Normalisasi seluruh `No. Waybill` ke **Teks murni (`@`)** sehingga mencegah error `#N/A` akibat beda tipe angka vs teks, serta deduplikasi file raw tumpang tindih mengambil data terbaru.
 
-3. **Tahap 3 — Ringkasan & Log Anomali**
+3. **Tahap 3 — Pemilahan Status Ter-update (DP Scan / Station Scan + FIX DATA)**
+   - **Drag & Drop** file `Pencarian Status Ter-update` (mendukung header gabungan 2 baris) dan otomatis mencocokkan dengan `FIX DATA` (dari hasil Tahap 2, `DATA FIKS` aktif, atau file Excel pilihan khusus).
+   - Filter multi-ceklis berdasarkan **Station Scan (DP Scan)**, **Jenis Scan**, **Alasan Paket Bermasalah**, dan **Keterangan FIX DATA**, lengkap dengan urutan sortir & pencarian cepat.
+   - 3 mode output Excel: **1 Sheet sesuai filter**, **Pisah Sheet per Station Scan** (`PATIH_RUMBIH`, `SMQ_GATEWAY`, dll.), atau **Pisah Sheet per Keterangan FIX DATA** — selalu dilengkapi sheet **`RINGKASAN`** cross-tab + tombol **Copy Resi Hasil Filter**.
+
+4. **Preview Langsung di Excel (`👁 Preview Langsung di Excel`)**
+   - Tersedia di Tahap 1, Tahap 2, Tahap 3, dan Ringkasan: 1 klik langsung membuat file sementara di `%TEMP%\JnTAutoData_preview` dan membukanya di Microsoft Excel tanpa dialog Save As.
+
+5. **Tahap 4 — Ringkasan & Log Anomali**
    - Dashboard KPI di layar aplikasi (Total FIX DATA, Aman, Perhatian, STUCK, Belum Scan Sampai, Total COD, jumlah Sprinter).
    - Breakdown per **Alasan Paket Bermasalah**, per **Sprinter Delivery**, **Log Anomali** (dapat difilter per kategori), dan tombol **Copy Ringkasan Laporan** siap tempel ke WhatsApp.
 

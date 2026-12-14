@@ -1,7 +1,7 @@
 """Application version and GitHub repository metadata for JnT Auto Data."""
 
 APP_NAME = "JnT Auto Data"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 
 GITHUB_OWNER = "DvnPpy"
 GITHUB_REPO = "JnT-AUTO-DATA"
