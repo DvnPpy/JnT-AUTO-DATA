@@ -1,8 +1,8 @@
 {
   "app_name": "JnT Auto Data",
-  "version": "1.0.1",
-  "release_date": "2026-12-13",
+  "version": "1.1.0",
+  "release_date": "2026-12-14",
   "download_url": "https://raw.githubusercontent.com/DvnPpy/JnT-AUTO-DATA/main/JnT%20Auto%20Data.exe",
-  "sha256": "8e4b6446568437872b6c9361ff6da26797d31701da0d1c0f2f50d50ade0f2cbf",
-  "notes": "Rilis v1.0.1: Pilihan multi-sheet dengan sistem ceklis di Tahap 1 (gabung beberapa sheet sekaligus dengan deduplikasi lintas sheet & ringkasan per sheet), perbaikan deteksi file multi-sheet, serta penyempurnaan pesan noise angka 16 digit."
+  "sha256": "0a907fe7d1458a6e84e951f6e79e97573277fc6f5a9e9af96cb459c2d1ac2ee1",
+  "notes": "Rilis v1.1.0: Fitur Pembanding DATA FIKS Sudah Ada di Tahap 1 (fokus tarik resi baru saja + KPI Sudah Ada & toggle Semua Resi), Mode Tahap 2 Gabung DATA FIKS Lama (keterangan manual tetap utuh) atau Export Hanya Data Baru, serta perbaikan baca kolom tanpa header di baris 1 (sheet SISA) & format jam bertitik."
 }

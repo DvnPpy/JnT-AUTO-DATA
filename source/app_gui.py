@@ -14,13 +14,16 @@ from typing import List, Optional
 
 from config_manager import DEFAULT_CONFIG, get_config_path, load_config, save_config
 from data_engine import (
+    ExistingFixDataset,
     Stage1Result,
     Stage2Result,
     detect_file_type,
     expand_input_paths,
     export_stage1_batches_excel,
     export_stage2_excel,
+    find_likely_fix_sheet,
     list_excel_sheets,
+    load_existing_fix_data,
     process_stage1_from_file,
     process_stage1_from_text,
     process_stage2_merge,
@@ -89,6 +92,7 @@ class JnTAutoDataApp(tk.Tk):
         self.stage1_all_sheets: List[str] = []
         self.stage1_selected_sheets: List[str] = []
         self._sheet_popup: Optional[tk.Toplevel] = None
+        self.existing_fix_data: Optional[ExistingFixDataset] = None
         self.stage2_files: List[str] = []
         self.stage2_result: Optional[Stage2Result] = None
         self._busy = False
@@ -427,6 +431,72 @@ class JnTAutoDataApp(tk.Tk):
 
         self._make_button(drop_right, "Pilih File Excel/CSV", self._browse_stage1_file, bg=PRIMARY).pack(side="left")
 
+        # Existing DATA FIKS Exclusion Bar (same workbook sheet OR separate Excel file)
+        excl_bar = tk.Frame(top_card, bg="#F8FAFC", highlightbackground="#E2E8F0", highlightthickness=1)
+        excl_bar.pack(fill="x", padx=12, pady=(0, 10))
+
+        tk.Label(
+            excl_bar,
+            text="Pembanding Sudah Ada (DATA FIKS):",
+            bg="#F8FAFC",
+            fg=TEXT_DARK,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="left", padx=(10, 6), pady=6)
+
+        self.var_excl_sheet = tk.StringVar(value="(Tidak Ada)")
+        self.cmb_excl_sheet = ttk.Combobox(
+            excl_bar,
+            textvariable=self.var_excl_sheet,
+            values=["(Tidak Ada)"],
+            width=26,
+            state="readonly",
+        )
+        self.cmb_excl_sheet.pack(side="left", padx=(0, 6), pady=6)
+        self.cmb_excl_sheet.bind("<<ComboboxSelected>>", lambda _e: self._on_excl_sheet_selected())
+
+        self._make_button(
+            excl_bar,
+            "📂 Pilih File Pembanding Lain",
+            self._browse_existing_fix_file,
+            bg="#475569",
+            padx=10,
+            pady=4,
+            font_size=8,
+        ).pack(side="left", padx=(0, 6), pady=5)
+
+        self._make_button(
+            excl_bar,
+            "✕ Reset",
+            self._clear_existing_fix,
+            bg="#94A3B8",
+            fg="#FFFFFF",
+            padx=8,
+            pady=4,
+            font_size=8,
+        ).pack(side="left", padx=(0, 10), pady=5)
+
+        self.var_only_new = tk.BooleanVar(value=True)
+        self.chk_only_new = tk.Checkbutton(
+            excl_bar,
+            text="Fokus Resi Baru Saja (lewatkan yg sudah ada)",
+            variable=self.var_only_new,
+            command=self._reprocess_stage1_current,
+            bg="#F8FAFC",
+            fg=PRIMARY,
+            font=("Segoe UI", 9, "bold"),
+            activebackground="#F8FAFC",
+        )
+        self.chk_only_new.pack(side="left", padx=4)
+
+        self.lbl_excl_info = tk.Label(
+            excl_bar,
+            text="Belum ada pembanding",
+            bg="#F8FAFC",
+            fg=TEXT_MUTED,
+            font=("Segoe UI", 8, "italic"),
+        )
+        self.lbl_excl_info.pack(side="right", padx=10)
+
         # Main split area: Left (Paste box), Right (Stats + Copy Batch buttons)
         body = tk.Frame(self.tab1, bg=BG_APP)
         body.pack(fill="both", expand=True)
@@ -475,11 +545,12 @@ class JnTAutoDataApp(tk.Tk):
         right_card = tk.Frame(body, bg=BG_CARD, highlightbackground=BORDER_CARD, highlightthickness=1)
         right_card.pack(side="right", fill="both", expand=True)
 
-        # KPI Row
+        # KPI Row (5 cards including Sudah Ada / Dilewati)
         kpi_frame = tk.Frame(right_card, bg=BG_CARD)
         kpi_frame.pack(fill="x", padx=12, pady=12)
         self.s1_kpi_total = self._create_kpi_card(kpi_frame, "Total Scan", "0", "#334155")
-        self.s1_kpi_valid = self._create_kpi_card(kpi_frame, "Resi Valid Unik", "0", SUCCESS)
+        self.s1_kpi_existing = self._create_kpi_card(kpi_frame, "Sudah Ada (Dilewati)", "0", PURPLE)
+        self.s1_kpi_valid = self._create_kpi_card(kpi_frame, "Resi Siap Tarik", "0", SUCCESS)
         self.s1_kpi_dups = self._create_kpi_card(kpi_frame, "Duplikat Dibuang", "0", WARNING)
         self.s1_kpi_noise = self._create_kpi_card(kpi_frame, "Noise / Salah Scan", "0", DANGER)
 
@@ -669,6 +740,138 @@ class JnTAutoDataApp(tk.Tk):
         self._make_button(fbar, "✓ Terapkan & Proses", on_apply, bg=PRIMARY, padx=12, pady=6, font_size=9).pack(side="right")
         self._make_button(fbar, "Batal", on_cancel, bg="#64748B", padx=12, pady=6, font_size=9).pack(side="right", padx=(0, 8))
 
+    def _sync_existing_fix_ui(self):
+        """Sync existing DATA FIKS labels across Tab 1 and Tab 2."""
+        if self.existing_fix_data and self.existing_fix_data.waybills:
+            cnt = len(self.existing_fix_data.waybills)
+            lbl = f"Aktif: {self.existing_fix_data.source_label} ({_fmt_num(cnt)} resi)"
+            self.lbl_excl_info.config(text=lbl, fg=PURPLE, font=("Segoe UI", 8, "bold"))
+            if hasattr(self, "lbl_s2_existing"):
+                self.lbl_s2_existing.config(text=lbl, fg=PURPLE, font=("Segoe UI", 9, "bold"))
+        else:
+            self.lbl_excl_info.config(text="Belum ada pembanding", fg=TEXT_MUTED, font=("Segoe UI", 8, "italic"))
+            if hasattr(self, "lbl_s2_existing"):
+                self.lbl_s2_existing.config(
+                    text="Belum ada DATA FIKS lama dipilih (opsional)",
+                    fg=TEXT_MUTED,
+                    font=("Segoe UI", 9, "italic"),
+                )
+
+    def _refresh_excl_sheet_options(self):
+        opts = ["(Tidak Ada)"]
+        if self.stage1_all_sheets:
+            likely = find_likely_fix_sheet(self.stage1_all_sheets)
+            if likely:
+                opts.append(f"Sheet: {likely} (disarankan)")
+            for s in self.stage1_all_sheets:
+                if s != likely:
+                    opts.append(f"Sheet: {s}")
+        self.cmb_excl_sheet["values"] = opts
+
+    def _on_excl_sheet_selected(self):
+        val = self.var_excl_sheet.get()
+        if not val or val == "(Tidak Ada)":
+            self.existing_fix_data = None
+            self._sync_existing_fix_ui()
+            self._reprocess_stage1_current()
+            return
+        if val.startswith("Sheet: ") and self.stage1_current_file:
+            sname = val[len("Sheet: "):].replace(" (disarankan)", "").strip()
+            try:
+                self._set_status(f"Memuat pembanding DATA FIKS dari sheet '{sname}'...", 30)
+                self.existing_fix_data = load_existing_fix_data(
+                    self.stage1_current_file, self.config_data, sheet_name=sname
+                )
+                self._sync_existing_fix_ui()
+                self._reprocess_stage1_current()
+            except Exception as exc:
+                messagebox.showerror("Gagal Membaca Sheet Pembanding", str(exc))
+
+    def _browse_existing_fix_file(self):
+        fp = filedialog.askopenfilename(
+            title="Pilih File Excel Pembanding (DATA FIKS / FIX DATA Lama)",
+            filetypes=[("Excel / CSV", "*.xlsx *.csv"), ("Semua File", "*.*")],
+        )
+        if not fp:
+            return
+        chosen_sheet = None
+        if fp.lower().endswith(".xlsx"):
+            sheets = list_excel_sheets(fp)
+            if len(sheets) > 1:
+                chosen_sheet = self._prompt_single_sheet(fp, sheets)
+                if chosen_sheet is None:
+                    return
+            elif sheets:
+                chosen_sheet = sheets[0]
+        try:
+            self._set_status(f"Memuat DATA FIKS pembanding: {os.path.basename(fp)}...", 35)
+            self.existing_fix_data = load_existing_fix_data(fp, self.config_data, sheet_name=chosen_sheet)
+            self.var_excl_sheet.set(f"File: {os.path.basename(fp)}")
+            self._sync_existing_fix_ui()
+            self._reprocess_stage1_current()
+            self._set_status(
+                f"DATA FIKS pembanding dimuat: {len(self.existing_fix_data.waybills)} resi ({self.existing_fix_data.source_label}).",
+                100,
+            )
+        except Exception as exc:
+            messagebox.showerror("Gagal Memuat File Pembanding", str(exc))
+
+    def _prompt_single_sheet(self, fp: str, sheets: List[str]) -> Optional[str]:
+        """Small modal dialog to pick which sheet holds DATA FIKS in an external workbook."""
+        result = {"sheet": None}
+        dlg = tk.Toplevel(self)
+        dlg.title("Pilih Sheet DATA FIKS")
+        dlg.geometry("360x165")
+        dlg.resizable(False, False)
+        dlg.configure(bg=BG_CARD)
+        dlg.transient(self)
+        dlg.grab_set()
+
+        tk.Label(
+            dlg,
+            text=f"File: {os.path.basename(fp)}",
+            bg=BG_CARD,
+            fg=TEXT_DARK,
+            font=("Segoe UI", 9, "bold"),
+            wraplength=330,
+        ).pack(anchor="w", padx=16, pady=(14, 4))
+        tk.Label(
+            dlg,
+            text="Pilih sheet yang berisi DATA FIKS / resi yang sudah ada:",
+            bg=BG_CARD,
+            fg=TEXT_MUTED,
+            font=("Segoe UI", 9),
+        ).pack(anchor="w", padx=16, pady=(0, 6))
+
+        likely = find_likely_fix_sheet(sheets) or sheets[0]
+        var_s = tk.StringVar(value=likely)
+        ttk.Combobox(dlg, textvariable=var_s, values=sheets, width=36, state="readonly").pack(padx=16, pady=(0, 12))
+
+        btns = tk.Frame(dlg, bg=BG_CARD)
+        btns.pack(fill="x", padx=16)
+
+        def ok():
+            result["sheet"] = var_s.get()
+            dlg.destroy()
+
+        self._make_button(btns, "✓ Pilih Sheet", ok, bg=PRIMARY, padx=12, pady=5).pack(side="right")
+        self._make_button(btns, "Batal", dlg.destroy, bg="#64748B", padx=12, pady=5).pack(side="right", padx=(0, 8))
+        self.wait_window(dlg)
+        return result["sheet"]
+
+    def _clear_existing_fix(self):
+        self.existing_fix_data = None
+        self.var_excl_sheet.set("(Tidak Ada)")
+        self._sync_existing_fix_ui()
+        self._reprocess_stage1_current()
+        self._set_status("Pembanding DATA FIKS dikosongkan.", 0)
+
+    def _reprocess_stage1_current(self):
+        if self.stage1_current_file:
+            self._reprocess_stage1_file()
+        elif self.txt_s1_paste.get("1.0", "end").strip():
+            self._process_stage1_paste()
+
     def _load_stage1_file(self, fp: str):
         self.stage1_current_file = fp
         self.lbl_s1_file.config(text=f"File aktif: {fp}")
@@ -684,6 +887,14 @@ class JnTAutoDataApp(tk.Tk):
         else:
             self.stage1_all_sheets = []
             self.stage1_selected_sheets = []
+
+        # Reset same-file sheet exclusion if previous exclusion came from a different file's sheet
+        if self.existing_fix_data and self.var_excl_sheet.get().startswith("Sheet: "):
+            self.existing_fix_data = None
+            self.var_excl_sheet.set("(Tidak Ada)")
+
+        self._refresh_excl_sheet_options()
+        self._sync_existing_fix_ui()
         self._update_sheet_button_label()
         self._reprocess_stage1_file()
 
@@ -692,12 +903,23 @@ class JnTAutoDataApp(tk.Tk):
             return
         try:
             chosen = list(self.stage1_selected_sheets) if self.stage1_selected_sheets else None
+            excl_set = self.existing_fix_data.waybills if self.existing_fix_data else None
+            excl_lbl = self.existing_fix_data.source_label if self.existing_fix_data else ""
+            only_new = bool(self.var_only_new.get())
             self._set_status(f"Memproses Tahap 1: {os.path.basename(self.stage1_current_file)}...", 40)
-            res = process_stage1_from_file(self.stage1_current_file, self.config_data, sheet_names=chosen)
+            res = process_stage1_from_file(
+                self.stage1_current_file,
+                self.config_data,
+                sheet_names=chosen,
+                existing_waybills=excl_set,
+                exclude_source_label=excl_lbl,
+                only_new_mode=only_new,
+            )
             self._display_stage1_result(res)
             sheet_info = f" ({len(chosen)} sheet)" if chosen and len(chosen) > 1 else ""
+            excl_info = f" | {len(res.existing_skipped)} sudah ada dilewati" if excl_set else ""
             self._set_status(
-                f"Tahap 1 selesai{sheet_info}: {len(res.valid_waybills)} resi valid siap dicopy ({len(res.anomalies)} catatan anomali/duplikat).",
+                f"Tahap 1 selesai{sheet_info}: {len(res.valid_waybills)} resi siap tarik{excl_info}.",
                 100,
             )
         except Exception as exc:
@@ -713,10 +935,19 @@ class JnTAutoDataApp(tk.Tk):
         self.stage1_all_sheets = []
         self.stage1_selected_sheets = []
         self._update_sheet_button_label()
+        self._refresh_excl_sheet_options()
         self.lbl_s1_file.config(text="Sumber aktif: Paste Manual")
-        res = process_stage1_from_text(txt, self.config_data)
+        excl_set = self.existing_fix_data.waybills if self.existing_fix_data else None
+        excl_lbl = self.existing_fix_data.source_label if self.existing_fix_data else ""
+        res = process_stage1_from_text(
+            txt,
+            self.config_data,
+            existing_waybills=excl_set,
+            exclude_source_label=excl_lbl,
+            only_new_mode=bool(self.var_only_new.get()),
+        )
         self._display_stage1_result(res)
-        self._set_status(f"Paste diproses: {len(res.valid_waybills)} resi valid siap dicopy.", 100)
+        self._set_status(f"Paste diproses: {len(res.valid_waybills)} resi siap dicopy.", 100)
 
     def _clear_stage1(self):
         self.txt_s1_paste.delete("1.0", "end")
@@ -725,8 +956,10 @@ class JnTAutoDataApp(tk.Tk):
         self.stage1_all_sheets = []
         self.stage1_selected_sheets = []
         self._update_sheet_button_label()
+        self._refresh_excl_sheet_options()
         self.lbl_s1_file.config(text="Tarik & lepas file Excel hasil scan ke sini, atau pilih file / paste di bawah.")
         self.s1_kpi_total.config(text="0")
+        self.s1_kpi_existing.config(text="0")
         self.s1_kpi_valid.config(text="0")
         self.s1_kpi_dups.config(text="0")
         self.s1_kpi_noise.config(text="0")
@@ -740,6 +973,7 @@ class JnTAutoDataApp(tk.Tk):
         dup_removed = sum(cnt - 1 for _, cnt, _ in res.duplicates)
 
         self.s1_kpi_total.config(text=_fmt_num(res.total_scanned))
+        self.s1_kpi_existing.config(text=_fmt_num(len(res.existing_skipped)))
         self.s1_kpi_valid.config(text=_fmt_num(len(res.valid_waybills)))
         self.s1_kpi_dups.config(text=_fmt_num(dup_removed))
         self.s1_kpi_noise.config(text=_fmt_num(noise_cnt))
@@ -747,18 +981,28 @@ class JnTAutoDataApp(tk.Tk):
         for w in self.s1_batch_inner.winfo_children():
             w.destroy()
 
-        if not res.valid_waybills:
-            tk.Label(
-                self.s1_batch_inner,
-                text="Tidak ada resi valid yang ditemukan. Cek pengaturan filter resi atau pilihan sheet.",
-                bg=BG_CARD,
-                fg=DANGER,
-                font=("Segoe UI", 9, "bold"),
-            ).pack(anchor="w", pady=10)
-            return
-
         b_sampai_size = int(self.config_data.get("batch_scan_sampai", 500))
         b_deliv_size = int(self.config_data.get("batch_monitoring_delivery", 200))
+
+        # Active exclusion notice banner
+        if res.exclude_source_label:
+            mode_txt = (
+                f"Fokus Resi Baru Saja ({_fmt_num(len(res.new_waybills))} baru siap tarik, {_fmt_num(len(res.existing_skipped))} sudah ada dilewati)"
+                if res.only_new_mode
+                else f"Mode Semua Resi ({_fmt_num(len(res.all_valid_waybills))} total: {_fmt_num(len(res.new_waybills))} baru + {_fmt_num(len(res.existing_skipped))} sudah ada)"
+            )
+            banner = tk.Frame(self.s1_batch_inner, bg="#F3E8FF", highlightbackground="#C084FC", highlightthickness=1)
+            banner.pack(fill="x", pady=(0, 8))
+            tk.Label(
+                banner,
+                text=f"Pembanding Aktif [{res.exclude_source_label}]  —  {mode_txt}",
+                bg="#F3E8FF",
+                fg="#581C87",
+                font=("Segoe UI", 8, "bold"),
+                anchor="w",
+                padx=8,
+                pady=5,
+            ).pack(fill="x")
 
         # Per-sheet summary strip (always helpful when checking 1 or multiple sheets)
         if res.sheet_stats:
@@ -778,11 +1022,19 @@ class JnTAutoDataApp(tk.Tk):
                 anchor="w",
             ).pack(fill="x", padx=8, pady=(6, 3))
             for st in res.sheet_stats:
-                line = (
-                    f"  • {st['sheet']}  —  Scan: {_fmt_num(st['scanned'])}  |  "
-                    f"Valid Unik Masuk: {_fmt_num(st['valid_added'])}  |  "
-                    f"Duplikat: {_fmt_num(st['dups'])}  |  Noise: {_fmt_num(st['noise'])}"
-                )
+                if res.exclude_source_label:
+                    line = (
+                        f"  • {st['sheet']}  —  Scan: {_fmt_num(st['scanned'])}  |  "
+                        f"Sudah Ada: {_fmt_num(st.get('skipped_existing', 0))}  |  "
+                        f"Baru: {_fmt_num(st.get('new_added', 0))}  |  "
+                        f"Dup: {_fmt_num(st['dups'])}  |  Noise: {_fmt_num(st['noise'])}"
+                    )
+                else:
+                    line = (
+                        f"  • {st['sheet']}  —  Scan: {_fmt_num(st['scanned'])}  |  "
+                        f"Valid Unik Masuk: {_fmt_num(st['valid_added'])}  |  "
+                        f"Duplikat: {_fmt_num(st['dups'])}  |  Noise: {_fmt_num(st['noise'])}"
+                    )
                 tk.Label(
                     st_card,
                     text=line,
@@ -792,6 +1044,23 @@ class JnTAutoDataApp(tk.Tk):
                     anchor="w",
                 ).pack(fill="x", padx=8, pady=1)
             tk.Frame(st_card, bg="#F8FAFC", height=4).pack()
+
+        if not res.valid_waybills:
+            empty_msg = (
+                f"Semua {_fmt_num(len(res.existing_skipped))} resi valid sudah ada di {res.exclude_source_label} — tidak ada resi baru yang perlu ditarik!"
+                if res.exclude_source_label and res.existing_skipped and res.only_new_mode
+                else "Tidak ada resi valid yang ditemukan. Cek pengaturan filter resi atau pilihan sheet."
+            )
+            tk.Label(
+                self.s1_batch_inner,
+                text=empty_msg,
+                bg=BG_CARD,
+                fg=SUCCESS if (res.exclude_source_label and res.existing_skipped) else DANGER,
+                font=("Segoe UI", 9, "bold"),
+                wraplength=560,
+                justify="left",
+            ).pack(anchor="w", pady=10)
+            return
 
         # Section A: Batch Scan Sampai (per 500)
         tk.Label(
@@ -961,6 +1230,68 @@ class JnTAutoDataApp(tk.Tk):
         self.tree_queue.configure(yscrollcommand=sb_q.set)
         self.tree_queue.pack(side="left", fill="x", expand=True)
         sb_q.pack(side="right", fill="y")
+
+        # Existing DATA FIKS Merge / New-Only Bar on Tab 2
+        s2_ex_bar = tk.Frame(top, bg="#F8FAFC", highlightbackground="#E2E8F0", highlightthickness=1)
+        s2_ex_bar.pack(fill="x", padx=12, pady=(0, 8))
+
+        tk.Label(
+            s2_ex_bar,
+            text="Mode DATA FIKS Lama:",
+            bg="#F8FAFC",
+            fg=TEXT_DARK,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="left", padx=(10, 6), pady=6)
+
+        self.var_s2_merge_mode = tk.StringVar(value="merge")
+        tk.Radiobutton(
+            s2_ex_bar,
+            text="Gabung DATA FIKS Lama + Baru (keterangan manual tetap utuh)",
+            variable=self.var_s2_merge_mode,
+            value="merge",
+            bg="#F8FAFC",
+            fg=TEXT_DARK,
+            activebackground="#F8FAFC",
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="left", padx=(0, 8))
+        tk.Radiobutton(
+            s2_ex_bar,
+            text="Export Hanya Data Baru (siap copy-paste)",
+            variable=self.var_s2_merge_mode,
+            value="new_only",
+            bg="#F8FAFC",
+            fg=TEXT_DARK,
+            activebackground="#F8FAFC",
+            font=("Segoe UI", 8),
+        ).pack(side="left", padx=(0, 10))
+
+        self._make_button(
+            s2_ex_bar,
+            "📂 Pilih DATA FIKS Lama",
+            self._browse_existing_fix_file,
+            bg="#475569",
+            padx=8,
+            pady=3,
+            font_size=8,
+        ).pack(side="left", padx=(0, 6), pady=5)
+        self._make_button(
+            s2_ex_bar,
+            "✕",
+            self._clear_existing_fix,
+            bg="#94A3B8",
+            padx=6,
+            pady=3,
+            font_size=8,
+        ).pack(side="left", padx=(0, 8), pady=5)
+
+        self.lbl_s2_existing = tk.Label(
+            s2_ex_bar,
+            text="Belum ada DATA FIKS lama dipilih (opsional)",
+            bg="#F8FAFC",
+            fg=TEXT_MUTED,
+            font=("Segoe UI", 8, "italic"),
+        )
+        self.lbl_s2_existing.pack(side="right", padx=10)
 
         # Process & Export Action Bar
         act_bar = tk.Frame(top, bg=BG_CARD)
@@ -1146,6 +1477,8 @@ class JnTAutoDataApp(tk.Tk):
         files_copy = list(self.stage2_files)
         cfg_copy = dict(self.config_data)
         s1_copy = self.stage1_result
+        ex_copy = self.existing_fix_data
+        merge_existing = (self.var_s2_merge_mode.get() == "merge") and (ex_copy is not None)
 
         def worker():
             try:
@@ -1154,6 +1487,8 @@ class JnTAutoDataApp(tk.Tk):
                     cfg_copy,
                     stage1_result=s1_copy,
                     progress_callback=lambda m, p: self.after(0, lambda msg=m, pct=p: self._set_status(msg, pct)),
+                    existing_fix=ex_copy,
+                    merge_with_existing=merge_existing,
                 )
                 self.after(0, lambda r=res: self._on_stage2_done(r))
             except Exception as exc:
@@ -1174,10 +1509,22 @@ class JnTAutoDataApp(tk.Tk):
             f"Belum Scan: {s['belum_scan']} | Duplikat dibersihkan: {s['delivery_dups_removed'] + s['sampai_dups_removed']}.",
             100,
         )
+        ex_summary = ""
+        if s.get("existing_source"):
+            if s.get("merge_with_existing"):
+                ex_summary = (
+                    f"• Baris dari DATA FIKS lama dipertahankan: {_fmt_num(s.get('existing_rows_kept', 0))}\n"
+                    f"• Baris baru ditambahkan: {_fmt_num(s.get('new_rows_added', 0))}\n"
+                )
+            else:
+                ex_summary = (
+                    f"• Mode Hanya Data Baru (dilewati karena sudah ada: {_fmt_num(s.get('overlap_with_existing', 0))})\n"
+                )
         messagebox.showinfo(
             "Validasi Selesai",
             f"Data berhasil digabung & divalidasi!\n\n"
             f"• Total FIX DATA unik: {_fmt_num(s['total_fix'])} resi\n"
+            f"{ex_summary}"
             f"• Total Scan Sampai unik: {_fmt_num(s['total_sampai'])} resi\n"
             f"• Aman (<= {s['safe_max']} hari): {_fmt_num(s['aman'])}\n"
             f"• Perhatian ({s['safe_max']+1}-{s['warn_max']} hari): {_fmt_num(s['perhatian'])}\n"
@@ -1206,10 +1553,11 @@ class JnTAutoDataApp(tk.Tk):
         shown = 0
         for rec in self.stage2_result.fix_rows:
             ket = rec["KETERANGAN"]
-            if st_filter != "Semua" and ket != st_filter:
+            auto_st = rec.get("__auto_status__", ket)
+            if st_filter != "Semua" and ket != st_filter and auto_st != st_filter:
                 continue
             if q:
-                hay = f"{rec['No. Waybill']} {rec['Sprinter Delivery']} {rec['Penerima']} {rec['Alasan Paket Bermasalah']}".lower()
+                hay = f"{rec['No. Waybill']} {rec['Sprinter Delivery']} {rec['Penerima']} {rec['Alasan Paket Bermasalah']} {ket}".lower()
                 if q not in hay:
                     continue
             dt_b = rec["Waktu Paket Bermasalah"].strftime("%Y-%m-%d %H:%M") if rec["Waktu Paket Bermasalah"] else ""
@@ -1229,7 +1577,7 @@ class JnTAutoDataApp(tk.Tk):
                     stuck_txt,
                     ket,
                 ),
-                tags=(ket,),
+                tags=(auto_st,),
             )
             shown += 1
 

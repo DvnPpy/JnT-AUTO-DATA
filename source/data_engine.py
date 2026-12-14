@@ -77,10 +77,25 @@ class AnomalyRecord:
 
 
 @dataclass
+class ExistingFixDataset:
+    source_label: str
+    file_path: str
+    sheet_name: str
+    waybills: set = field(default_factory=set)
+    ordered_waybills: List[str] = field(default_factory=list)
+    records: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+
+
+@dataclass
 class Stage1Result:
     source_label: str
     total_scanned: int = 0
     valid_waybills: List[str] = field(default_factory=list)
+    all_valid_waybills: List[str] = field(default_factory=list)
+    existing_skipped: List[str] = field(default_factory=list)
+    new_waybills: List[str] = field(default_factory=list)
+    exclude_source_label: str = ""
+    only_new_mode: bool = True
     duplicates: List[Tuple[str, int, str]] = field(default_factory=list)
     anomalies: List[AnomalyRecord] = field(default_factory=list)
     batches_sampai: List[List[str]] = field(default_factory=list)
@@ -265,16 +280,134 @@ def chunk_list(items: List[str], size: int) -> List[List[str]]:
     return [items[i:i + size] for i in range(0, len(items), size)]
 
 
+def find_likely_fix_sheet(sheet_names: List[str]) -> Optional[str]:
+    """Suggest a sheet that likely holds existing FIX DATA (e.g. 'DATA FIKS', 'FIX DATA')."""
+    for s in sheet_names:
+        low = s.strip().lower()
+        if any(k in low for k in ("data fiks", "fix data", "data fix", "fiks", "fix")):
+            return s
+    return None
+
+
+def load_existing_fix_data(
+    path: str,
+    config: dict,
+    sheet_name: Optional[str] = None,
+) -> ExistingFixDataset:
+    """
+    Load an existing FIX DATA / DATA FIKS sheet (from the same workbook or another file).
+    Supports both structured 9-column FIX DATA tables (preserving manual keterangan & SCAN SAMPAI)
+    and simple waybill-only lists.
+    """
+    fname = os.path.basename(path)
+    if path.lower().endswith(".csv"):
+        rows = read_csv_rows(path)
+        actual_sheet = "CSV"
+    else:
+        if sheet_name is None:
+            sheets = list_excel_sheets(path)
+            sheet_name = find_likely_fix_sheet(sheets) or (sheets[0] if sheets else None)
+        actual_sheet, rows = read_excel_sheet_rows(path, sheet_name=sheet_name)
+
+    ds = ExistingFixDataset(
+        source_label=f"{fname} [{actual_sheet}]",
+        file_path=path,
+        sheet_name=actual_sheet,
+    )
+    non_empty = [r for r in rows if any(c is not None and str(c).strip() != "" for c in r)]
+    if not non_empty:
+        return ds
+
+    headers = list(non_empty[0])
+    header_map = {_normalize_header(h): i for i, h in enumerate(headers) if h is not None and str(h).strip()}
+    has_wb_header = ("no. waybill" in header_map) or ("no waybill" in header_map)
+
+    auto_status_labels = {"aman", "perhatian", "stuck", "belum scan sampai", ""}
+
+    if has_wb_header:
+        for row in non_empty[1:]:
+            raw_wb = _get_col_value(row, header_map, "no. waybill", "no waybill")
+            wb_str = normalize_waybill(raw_wb)
+            if not wb_str:
+                continue
+            ok, _ = validate_waybill(wb_str, config)
+            if not ok:
+                continue
+            if wb_str in ds.waybills:
+                continue
+
+            dt_prob = _parse_datetime(_get_col_value(row, header_map, "waktu paket bermasalah"))
+            dt_scan = _parse_datetime(_get_col_value(row, header_map, "scan sampai", "waktu sampai"))
+            cod_val = _parse_number(_get_col_value(row, header_map, "cod"))
+            raw_ket = _get_col_value(row, header_map, "keterangan", "ket")
+            ket_str = str(raw_ket).strip() if raw_ket is not None else ""
+            is_manual_ket = bool(ket_str) and (ket_str.lower() not in auto_status_labels)
+
+            rec = {
+                "No. Waybill": wb_str,
+                "Alasan Paket Bermasalah": str(
+                    _get_col_value(row, header_map, "alasan paket bermasalah") or ""
+                ).strip(),
+                "Sprinter Delivery": str(
+                    _get_col_value(row, header_map, "sprinter delivery") or ""
+                ).strip(),
+                "Waktu Paket Bermasalah": dt_prob,
+                "Penerima": str(_get_col_value(row, header_map, "penerima") or "").strip(),
+                "COD": int(cod_val) if float(cod_val).is_integer() else round(cod_val, 2),
+                "SCAN SAMPAI": dt_scan,
+                "KETERANGAN_MANUAL": ket_str if is_manual_ket else "",
+                "__is_existing__": True,
+                "__manual_ket__": is_manual_ket,
+                "__source__": ds.source_label,
+            }
+            ds.waybills.add(wb_str)
+            ds.ordered_waybills.append(wb_str)
+            ds.records[wb_str] = rec
+    else:
+        # Fallback: extract all valid waybills from any column (e.g. plain list)
+        for row in non_empty:
+            for cell in row:
+                wb_str = normalize_waybill(cell)
+                if not wb_str or wb_str in ds.waybills:
+                    continue
+                ok, _ = validate_waybill(wb_str, config)
+                if ok:
+                    ds.waybills.add(wb_str)
+                    ds.ordered_waybills.append(wb_str)
+                    ds.records[wb_str] = {
+                        "No. Waybill": wb_str,
+                        "Alasan Paket Bermasalah": "",
+                        "Sprinter Delivery": "",
+                        "Waktu Paket Bermasalah": None,
+                        "Penerima": "",
+                        "COD": 0,
+                        "SCAN SAMPAI": None,
+                        "KETERANGAN_MANUAL": "",
+                        "__is_existing__": True,
+                        "__manual_ket__": False,
+                        "__source__": ds.source_label,
+                    }
+    return ds
+
+
 def process_stage1_from_sheet_datasets(
     datasets: List[Tuple[str, List[Tuple[Any, ...]]]],
     source_label: str,
     config: dict,
+    existing_waybills: Optional[set] = None,
+    exclude_source_label: str = "",
+    only_new_mode: bool = True,
 ) -> Stage1Result:
     """
     Unpivot, normalize, smart-filter, deduplicate across ALL selected sheets,
+    optionally exclude waybills that already exist in DATA FIKS / FIX DATA,
     track per-sheet statistics, and batch Stage 1 scan data.
     """
-    res = Stage1Result(source_label=source_label)
+    res = Stage1Result(
+        source_label=source_label,
+        exclude_source_label=exclude_source_label if existing_waybills else "",
+        only_new_mode=only_new_mode,
+    )
     if not datasets:
         return res
 
@@ -282,10 +415,13 @@ def process_stage1_from_sheet_datasets(
     dup_counter = Counter()
     dup_sources = defaultdict(list)
     multi_sheet = len(datasets) > 1
+    existing_set = existing_waybills or set()
 
     for sheet_title, rows in datasets:
         st_scanned = 0
         st_valid_added = 0
+        st_skipped_existing = 0
+        st_new_added = 0
         st_dups = 0
         st_noise = 0
 
@@ -293,35 +429,44 @@ def process_stage1_from_sheet_datasets(
         if not non_empty_rows:
             if sheet_title:
                 res.sheet_stats.append(
-                    {"sheet": sheet_title, "scanned": 0, "valid_added": 0, "dups": 0, "noise": 0}
+                    {
+                        "sheet": sheet_title,
+                        "scanned": 0,
+                        "valid_added": 0,
+                        "skipped_existing": 0,
+                        "new_added": 0,
+                        "dups": 0,
+                        "noise": 0,
+                    }
                 )
             continue
 
         max_cols = max(len(r) for r in non_empty_rows)
         first_row = list(non_empty_rows[0]) + [None] * (max_cols - len(non_empty_rows[0]))
-
-        non_blank_first = [c for c in first_row if c is not None and str(c).strip() != ""]
-        header_like_count = sum(1 for c in non_blank_first if _looks_like_stage1_header(c, config))
-        has_header = bool(non_blank_first) and (header_like_count / len(non_blank_first) >= 0.5)
-
-        if has_header:
-            col_names = [
-                str(first_row[i]).strip() if first_row[i] is not None and str(first_row[i]).strip() else f"Kolom {i+1}"
-                for i in range(max_cols)
-            ]
-            data_rows = non_empty_rows[1:]
-            start_row_num = 2
-        else:
-            col_names = [f"Kolom {i+1}" for i in range(max_cols)]
-            data_rows = non_empty_rows
-            start_row_num = 1
-
         src_prefix = f"{source_label} [{sheet_title}]" if sheet_title else source_label
 
+        # Per-column header detection so sheets mixing headerless waybill columns
+        # and titled columns (like 'SISA' with waybills in A-C and headers in E-N) never lose Row 1!
         for c_idx in range(max_cols):
-            cname = col_names[c_idx]
+            first_cell = first_row[c_idx]
+            first_code = normalize_waybill(first_cell)
+            first_is_valid_wb = bool(first_code) and validate_waybill(first_code, config)[0]
+
+            if first_is_valid_wb:
+                cname = f"Kolom {c_idx + 1}"
+                col_rows = non_empty_rows
+                start_row_num = 1
+            else:
+                cname = (
+                    str(first_cell).strip()
+                    if first_cell is not None and str(first_cell).strip()
+                    else f"Kolom {c_idx + 1}"
+                )
+                col_rows = non_empty_rows[1:]
+                start_row_num = 2
+
             col_count = 0
-            for r_offset, row in enumerate(data_rows):
+            for r_offset, row in enumerate(col_rows):
                 if c_idx >= len(row):
                     continue
                 raw_val = row[c_idx]
@@ -355,8 +500,14 @@ def process_stage1_from_sheet_datasets(
                     dup_sources[code].append(loc)
                 else:
                     seen_valid.add(code)
-                    res.valid_waybills.append(code)
+                    res.all_valid_waybills.append(code)
                     st_valid_added += 1
+                    if existing_set and code in existing_set:
+                        res.existing_skipped.append(code)
+                        st_skipped_existing += 1
+                    else:
+                        res.new_waybills.append(code)
+                        st_new_added += 1
 
             if col_count > 0:
                 col_key = f"[{sheet_title}] {cname}" if multi_sheet and sheet_title else cname
@@ -368,6 +519,8 @@ def process_stage1_from_sheet_datasets(
                     "sheet": sheet_title,
                     "scanned": st_scanned,
                     "valid_added": st_valid_added,
+                    "skipped_existing": st_skipped_existing,
+                    "new_added": st_new_added,
                     "dups": st_dups,
                     "noise": st_noise,
                 }
@@ -387,6 +540,12 @@ def process_stage1_from_sheet_datasets(
             )
         )
 
+    # Choose active list for batching depending on exclusion & toggle mode
+    if existing_set and only_new_mode:
+        res.valid_waybills = list(res.new_waybills)
+    else:
+        res.valid_waybills = list(res.all_valid_waybills)
+
     res.batches_sampai = chunk_list(res.valid_waybills, config.get("batch_scan_sampai", 500))
     res.batches_delivery = chunk_list(res.valid_waybills, config.get("batch_monitoring_delivery", 200))
     return res
@@ -396,9 +555,19 @@ def process_stage1_from_rows(
     rows: List[Tuple[Any, ...]],
     source_label: str,
     config: dict,
+    existing_waybills: Optional[set] = None,
+    exclude_source_label: str = "",
+    only_new_mode: bool = True,
 ) -> Stage1Result:
     """Unpivot, normalize, smart-filter, deduplicate, and batch Stage 1 scan data."""
-    return process_stage1_from_sheet_datasets([("", rows)], source_label, config)
+    return process_stage1_from_sheet_datasets(
+        [("", rows)],
+        source_label,
+        config,
+        existing_waybills=existing_waybills,
+        exclude_source_label=exclude_source_label,
+        only_new_mode=only_new_mode,
+    )
 
 
 def process_stage1_from_file(
@@ -406,16 +575,33 @@ def process_stage1_from_file(
     config: dict,
     sheet_name: Optional[str] = None,
     sheet_names: Optional[List[str]] = None,
+    existing_waybills: Optional[set] = None,
+    exclude_source_label: str = "",
+    only_new_mode: bool = True,
 ) -> Stage1Result:
     fname = os.path.basename(path)
     if path.lower().endswith(".csv"):
         rows = read_csv_rows(path)
-        return process_stage1_from_sheet_datasets([("", rows)], fname, config)
+        return process_stage1_from_sheet_datasets(
+            [("", rows)],
+            fname,
+            config,
+            existing_waybills=existing_waybills,
+            exclude_source_label=exclude_source_label,
+            only_new_mode=only_new_mode,
+        )
 
     # Multi-sheet selection takes priority when provided
     if sheet_names:
         datasets = read_excel_multi_sheets(path, sheet_names)
-        return process_stage1_from_sheet_datasets(datasets, fname, config)
+        return process_stage1_from_sheet_datasets(
+            datasets,
+            fname,
+            config,
+            existing_waybills=existing_waybills,
+            exclude_source_label=exclude_source_label,
+            only_new_mode=only_new_mode,
+        )
 
     # Smart default: prefer 'Sheet1' if exists and no sheet explicitly chosen
     if sheet_name is None:
@@ -425,10 +611,23 @@ def process_stage1_from_file(
         elif sheets:
             sheet_name = sheets[0]
     actual_sheet, rows = read_excel_sheet_rows(path, sheet_name=sheet_name)
-    return process_stage1_from_sheet_datasets([(actual_sheet, rows)], fname, config)
+    return process_stage1_from_sheet_datasets(
+        [(actual_sheet, rows)],
+        fname,
+        config,
+        existing_waybills=existing_waybills,
+        exclude_source_label=exclude_source_label,
+        only_new_mode=only_new_mode,
+    )
 
 
-def process_stage1_from_text(text: str, config: dict) -> Stage1Result:
+def process_stage1_from_text(
+    text: str,
+    config: dict,
+    existing_waybills: Optional[set] = None,
+    exclude_source_label: str = "",
+    only_new_mode: bool = True,
+) -> Stage1Result:
     """Parse pasted text (tab/comma/newline separated) from Excel or barcode scanner."""
     lines = text.splitlines()
     rows = []
@@ -444,7 +643,14 @@ def process_stage1_from_text(text: str, config: dict) -> Stage1Result:
         else:
             parts = [line]
         rows.append(tuple(p.strip() for p in parts))
-    return process_stage1_from_rows(rows, "Paste Manual", config)
+    return process_stage1_from_rows(
+        rows,
+        "Paste Manual",
+        config,
+        existing_waybills=existing_waybills,
+        exclude_source_label=exclude_source_label,
+        only_new_mode=only_new_mode,
+    )
 
 
 def expand_input_paths(paths: List[str]) -> List[str]:
@@ -494,12 +700,17 @@ def _parse_datetime(val: Any) -> Optional[datetime.datetime]:
         return None
     for fmt in (
         "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H.%M.%S",
         "%Y-%m-%d %H:%M",
+        "%Y-%m-%d %H.%M",
         "%Y-%m-%d",
         "%d/%m/%Y %H:%M:%S",
+        "%d/%m/%Y %H.%M.%S",
         "%d/%m/%Y %H:%M",
+        "%d/%m/%Y %H.%M",
         "%d/%m/%Y",
         "%d-%m-%Y %H:%M:%S",
+        "%d-%m-%Y %H.%M.%S",
         "%d-%m-%Y %H:%M",
         "%d-%m-%Y",
     ):
@@ -573,6 +784,8 @@ def process_stage2_merge(
     config: dict,
     stage1_result: Optional[Stage1Result] = None,
     progress_callback=None,
+    existing_fix: Optional[ExistingFixDataset] = None,
+    merge_with_existing: bool = False,
 ) -> Stage2Result:
     """
     Merge multiple Monitor Delivery and Monitor Sampai raw files,
@@ -784,23 +997,104 @@ def process_stage2_merge(
     sprinter_cod = defaultdict(float)
     total_cod = 0.0
     missing_scan_anomalies: List[AnomalyRecord] = []
+    existing_overlap_logs: List[AnomalyRecord] = []
 
-    for wb_str in sorted(delivery_best.keys()):
-        rec = dict(delivery_best[wb_str][0])
-        sampai_rec = sampai_lookup.get(wb_str)
-        dt_sampai = sampai_rec["Waktu Sampai"] if sampai_rec else None
+    existing_rows_kept = 0
+    new_rows_added = 0
+    existing_wb_set = existing_fix.waybills if existing_fix else set()
 
+    def _compute_stuck_and_ket(dt_sampai, manual_ket: str = ""):
         if dt_sampai is not None:
             stuck_days = (today - dt_sampai.date()).days + 1
             if stuck_days <= safe_max:
-                ket = "Aman"
+                auto_ket = "Aman"
             elif stuck_days <= warn_max:
-                ket = "Perhatian"
+                auto_ket = "Perhatian"
             else:
-                ket = "STUCK"
+                auto_ket = "STUCK"
         else:
             stuck_days = None
-            ket = "Belum Scan Sampai"
+            auto_ket = "Belum Scan Sampai"
+        ket_display = manual_ket if manual_ket else auto_ket
+        return stuck_days, ket_display, auto_ket
+
+    def _tally_row(rec: Dict[str, Any], auto_ket: str):
+        nonlocal total_cod
+        status_counts[auto_ket] += 1
+        reason = rec["Alasan Paket Bermasalah"] or "(Kosong)"
+        sprinter = rec["Sprinter Delivery"] or "(Kosong)"
+        cod = float(rec["COD"] or 0)
+        total_cod += cod
+        reason_counts[reason] += 1
+        reason_cod[reason] += cod
+        sprinter_counts[sprinter] += 1
+        sprinter_cod[sprinter] += cod
+        if auto_ket == "STUCK":
+            sprinter_stuck[sprinter] += 1
+
+    # 1. If merging with existing DATA FIKS lama, preserve existing rows first (keeping manual keterangan!)
+    if existing_fix is not None and merge_with_existing:
+        for wb_str in existing_fix.ordered_waybills:
+            old_rec = dict(existing_fix.records[wb_str])
+            sampai_rec = sampai_lookup.get(wb_str)
+            # Keep existing SCAN SAMPAI if present, else fill from newly pulled Monitor Sampai
+            dt_sampai = old_rec.get("SCAN SAMPAI")
+            scan_in_sampai_sheet = wb_str in sampai_lookup
+            if dt_sampai is None and sampai_rec is not None:
+                dt_sampai = sampai_rec["Waktu Sampai"]
+
+            if wb_str in delivery_best:
+                existing_overlap_logs.append(
+                    AnomalyRecord(
+                        category="Sudah Ada di DATA FIKS Lama",
+                        value=wb_str,
+                        source=delivery_best[wb_str][2],
+                        detail="Data & keterangan manual dari DATA FIKS lama dipertahankan (SCAN SAMPAI dilengkapi jika sebelumnya kosong)",
+                    )
+                )
+
+            manual_ket = old_rec.get("KETERANGAN_MANUAL", "")
+            stuck_days, ket_display, auto_ket = _compute_stuck_and_ket(dt_sampai, manual_ket)
+            if dt_sampai is None:
+                missing_scan_anomalies.append(
+                    AnomalyRecord(
+                        category="Belum Scan Sampai",
+                        value=wb_str,
+                        source=old_rec.get("__source__", "DATA FIKS Lama"),
+                        detail="Tidak memiliki tanggal SCAN SAMPAI (baik di DATA FIKS lama maupun raw baru)",
+                    )
+                )
+
+            old_rec["SCAN SAMPAI"] = dt_sampai
+            old_rec["STUCK"] = stuck_days
+            old_rec["KETERANGAN"] = ket_display
+            old_rec["__auto_status__"] = auto_ket
+            old_rec["__scan_in_sheet__"] = scan_in_sampai_sheet
+            old_rec["__is_existing__"] = True
+            res.fix_rows.append(old_rec)
+            _tally_row(old_rec, auto_ket)
+            existing_rows_kept += 1
+
+    # 2. Process newly pulled Monitor Delivery rows
+    for wb_str in sorted(delivery_best.keys()):
+        if existing_wb_set and wb_str in existing_wb_set:
+            if not merge_with_existing:
+                existing_overlap_logs.append(
+                    AnomalyRecord(
+                        category="Dilewati (Sudah Ada di DATA FIKS)",
+                        value=wb_str,
+                        source=delivery_best[wb_str][2],
+                        detail=f"Sudah ada di {existing_fix.source_label}; tidak dimasukkan ke output data baru",
+                    )
+                )
+            continue
+
+        rec = dict(delivery_best[wb_str][0])
+        sampai_rec = sampai_lookup.get(wb_str)
+        dt_sampai = sampai_rec["Waktu Sampai"] if sampai_rec else None
+        stuck_days, ket_display, auto_ket = _compute_stuck_and_ket(dt_sampai)
+
+        if dt_sampai is None:
             missing_scan_anomalies.append(
                 AnomalyRecord(
                     category="Belum Scan Sampai",
@@ -812,30 +1106,24 @@ def process_stage2_merge(
 
         rec["SCAN SAMPAI"] = dt_sampai
         rec["STUCK"] = stuck_days
-        rec["KETERANGAN"] = ket
+        rec["KETERANGAN"] = ket_display
+        rec["__auto_status__"] = auto_ket
+        rec["__scan_in_sheet__"] = True
+        rec["__is_existing__"] = False
+        rec["__manual_ket__"] = False
         res.fix_rows.append(rec)
+        _tally_row(rec, auto_ket)
+        new_rows_added += 1
 
-        status_counts[ket] += 1
-        reason = rec["Alasan Paket Bermasalah"] or "(Kosong)"
-        sprinter = rec["Sprinter Delivery"] or "(Kosong)"
-        cod = float(rec["COD"] or 0)
-        total_cod += cod
-
-        reason_counts[reason] += 1
-        reason_cod[reason] += cod
-        sprinter_counts[sprinter] += 1
-        sprinter_cod[sprinter] += cod
-        if ket == "STUCK":
-            sprinter_stuck[sprinter] += 1
-
-    # Order anomalies by priority: missing scan -> stage1 missing -> noise -> duplicates
+    # Order anomalies by priority: missing scan -> stage1 missing -> existing overlap -> noise -> duplicates
     res.anomalies.extend(missing_scan_anomalies)
+    res.anomalies.extend(existing_overlap_logs)
 
     # Cross-check with Stage 1 if user ran Stage 1 in this session
     if stage1_result is not None:
         s1_set = set(stage1_result.valid_waybills)
-        deliv_set = set(delivery_best.keys())
-        missing_in_deliv = sorted(s1_set - deliv_set)
+        covered_set = set(delivery_best.keys()) | (existing_wb_set if merge_with_existing else set())
+        missing_in_deliv = sorted(s1_set - covered_set)
         for wb_str in missing_in_deliv:
             res.anomalies.append(
                 AnomalyRecord(
@@ -873,6 +1161,11 @@ def process_stage2_merge(
 
     res.summary = {
         "total_fix": total_fix,
+        "existing_rows_kept": existing_rows_kept,
+        "new_rows_added": new_rows_added,
+        "overlap_with_existing": len(existing_overlap_logs),
+        "merge_with_existing": bool(existing_fix is not None and merge_with_existing),
+        "existing_source": existing_fix.source_label if existing_fix else "",
         "total_sampai": len(res.sampai_rows),
         "raw_delivery_rows": res.raw_delivery_rows,
         "raw_sampai_rows": res.raw_sampai_rows,
@@ -958,14 +1251,24 @@ def export_stage2_excel(
     _style_header_row(ws_fix, 1, len(DELIVERY_OUTPUT_COLS), fill_hex="0F172A")
 
     for idx, rec in enumerate(result.fix_rows, start=2):
-        # Active formulas so Excel recalculates daily on open
-        f_scan = f"=IFERROR(INDEX('SCAN SAMPAI'!$B:$B,MATCH(A{idx},'SCAN SAMPAI'!$A:$A,0)),\"\")"
+        # For existing rows whose SCAN SAMPAI came from old DATA FIKS (not in new SCAN SAMPAI sheet),
+        # keep the existing datetime directly; otherwise use live INDEX/MATCH lookup!
+        if rec.get("__is_existing__") and not rec.get("__scan_in_sheet__", True) and rec.get("SCAN SAMPAI") is not None:
+            col_scan = rec["SCAN SAMPAI"]
+        else:
+            col_scan = f"=IFERROR(INDEX('SCAN SAMPAI'!$B:$B,MATCH(A{idx},'SCAN SAMPAI'!$A:$A,0)),\"\")"
+
         f_stuck = f"=IF(G{idx}=\"\",\"\",(TODAY()+1)-INT(G{idx}))"
-        f_ket = (
-            f"=IF(G{idx}=\"\",\"Belum Scan Sampai\","
-            f"IF(H{idx}<={safe_max},\"Aman\","
-            f"IF(H{idx}<={warn_max},\"Perhatian\",\"STUCK\")))"
-        )
+
+        # Preserve manual keterangan from existing DATA FIKS lama (e.g. TOLAK RETUR, TIDAK/BELUM RETUR)
+        if rec.get("__manual_ket__") and rec.get("KETERANGAN"):
+            col_ket = rec["KETERANGAN"]
+        else:
+            col_ket = (
+                f"=IF(G{idx}=\"\",\"Belum Scan Sampai\","
+                f"IF(H{idx}<={safe_max},\"Aman\","
+                f"IF(H{idx}<={warn_max},\"Perhatian\",\"STUCK\")))"
+            )
 
         row_vals = [
             rec["No. Waybill"],
@@ -974,9 +1277,9 @@ def export_stage2_excel(
             rec["Waktu Paket Bermasalah"],
             rec["Penerima"],
             rec["COD"],
-            f_scan,
+            col_scan,
             f_stuck,
-            f_ket,
+            col_ket,
         ]
         ws_fix.append(row_vals)
         is_zebra = (idx % 2 == 1)
@@ -1091,6 +1394,11 @@ def export_stage2_excel(
     kpi_rows = [
         ("Metrik Utama", "Nilai"),
         ("Total Resi Unik (FIX DATA)", s.get("total_fix", 0)),
+    ]
+    if s.get("existing_source"):
+        kpi_rows.append(("Baris Dipertahankan dari DATA FIKS Lama", s.get("existing_rows_kept", 0)))
+        kpi_rows.append(("Baris Baru Ditambahkan", s.get("new_rows_added", 0)))
+    kpi_rows.extend([
         ("Total Resi Scan Sampai", s.get("total_sampai", 0)),
         (f"Status Aman (<= {safe_max} hari)", s.get("aman", 0)),
         (f"Status Perhatian ({safe_max + 1}-{warn_max} hari)", s.get("perhatian", 0)),
@@ -1100,7 +1408,7 @@ def export_stage2_excel(
         ("Jumlah Sprinter Delivery", s.get("total_sprinter", 0)),
         ("Duplikat Raw Dibersihkan", s.get("delivery_dups_removed", 0) + s.get("sampai_dups_removed", 0)),
         ("Total Catatan Log Anomali", s.get("total_anomalies", 0)),
-    ]
+    ])
 
     r_ptr = 4
     ws_sum.cell(row=r_ptr, column=1, value=kpi_rows[0][0])
