@@ -1,14 +1,14 @@
-# JnT Auto Data (v1.2.0)
+# JnT Auto Data (v1.2.1)
 
 Aplikasi desktop Windows (standalone `.exe`, tanpa browser & tanpa folder data wajib) untuk otomatisasi pembersihan scan awal, pemecahan batch per 500/200, serta penggabungan & validasi file raw **Monitor Delivery** dan **Monitor Sampai** menjadi laporan Excel multi-sheet siap pakai — lengkap dengan **Auto-Update otomatis dari GitHub**.
 
 ## Fitur Utama
 
-1. **Tahap 1 — Scan Awal, Multi-Sheet Ceklis & Filter Resi Baru (Per 500 / Per 200)**
+1. **Tahap 1 — Scan Awal, Multi-Sheet Ceklis & Filter Resi Baru (Per 1.000 / 500 / 200)**
    - Mendukung **Drag & Drop** file Excel/CSV (multi-kolom maupun 1 kolom), **pemilihan multi-sheet dengan sistem ceklis**, dan **Paste langsung** dari Excel/scanner.
    - **Pembanding `DATA FIKS` Sudah Ada:** pilih sheet pembanding dari file yang sama (misal `DATA FIKS`) atau file Excel terpisah agar resi yang sudah ditarik otomatis dilewati, sehingga Batch Copy fokus hanya berisi **resi baru yang belum ditarik** (tersedia toggle jika ingin melihat semua resi).
    - Unpivot otomatis (aman untuk kolom tanpa header di baris 1), normalisasi resi ke format teks, deduplikasi lintas sheet, dan filter cerdas salah scan/noise.
-   - Tombol **Copy Batch** sekali klik untuk cek Scan Sampai (per 500) dan Monitoring Delivery (per 200), plus opsi export daftar batch ke Excel.
+   - Tombol **Copy Batch** sekali klik untuk cek **Status Ter-update (per 1.000)**, **Scan Sampai (per 500)**, dan **Monitoring Delivery (per 200)**, plus opsi preview & export Excel daftar batch (tersedia juga tombol Copy Batch per 1.000 langsung di Tab 2 dari hasil `FIX DATA`).
 
 2. **Tahap 2 — Gabung & Validasi Raw (`FIX DATA`) + Mode Gabung `DATA FIKS` Lama**
    - **Drag & Drop** banyak file Excel sekaligus atau langsung 1 folder — otomatis mendeteksi file `Monitor Delivery` vs `Monitor Sampai`.

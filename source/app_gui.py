@@ -18,6 +18,7 @@ from data_engine import (
     Stage1Result,
     Stage2Result,
     StatusSortResult,
+    chunk_list,
     create_temp_preview_path,
     detect_file_type,
     detect_status_update_file,
@@ -289,7 +290,7 @@ class JnTAutoDataApp(tk.Tk):
         self.tab3 = tk.Frame(self.notebook, bg=BG_APP)
         self.tab4 = tk.Frame(self.notebook, bg=BG_APP)
 
-        self.notebook.add(self.tab1, text="  1. Scan Awal & Batch (500/200)  ")
+        self.notebook.add(self.tab1, text="  1. Scan Awal & Batch (1000/500/200)  ")
         self.notebook.add(self.tab2, text="  2. Gabung & Validasi (FIX DATA)  ")
         self.notebook.add(self.tab_status, text="  3. Pemilahan Status / DP Scan  ")
         self.notebook.add(self.tab3, text="  4. Ringkasan & Log Anomali  ")
@@ -1021,6 +1022,7 @@ class JnTAutoDataApp(tk.Tk):
         for w in self.s1_batch_inner.winfo_children():
             w.destroy()
 
+        b_status_size = int(self.config_data.get("batch_status_terupdate", 1000))
         b_sampai_size = int(self.config_data.get("batch_scan_sampai", 500))
         b_deliv_size = int(self.config_data.get("batch_monitoring_delivery", 200))
 
@@ -1101,6 +1103,27 @@ class JnTAutoDataApp(tk.Tk):
                 justify="left",
             ).pack(anchor="w", pady=10)
             return
+
+        # Section 0: Batch Cek Status Ter-update (per 1000)
+        tk.Label(
+            self.s1_batch_inner,
+            text=f"Batch Cek Status Ter-update (per {_fmt_num(b_status_size)} resi) — klik tombol untuk langsung Copy:",
+            bg=BG_CARD,
+            fg=TEXT_DARK,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(anchor="w", pady=(4, 6))
+
+        grid_st = tk.Frame(self.s1_batch_inner, bg=BG_CARD)
+        grid_st.pack(fill="x", pady=(0, 12))
+        for i, batch in enumerate(res.batches_status_terupdate):
+            start_n = i * b_status_size + 1
+            end_n = start_n + len(batch) - 1
+            lbl_text = f"Copy Status Batch {i+1} ({start_n}-{end_n})"
+            btn = self._make_button(grid_st, lbl_text, None, bg="#6D28D9", padx=12, pady=6, font_size=9)
+            btn.config(command=lambda b=batch, b_btn=btn, idx=i + 1: self._copy_batch(b, b_btn, f"Status Batch {idx}"))
+            btn.grid(row=i // 3, column=i % 3, padx=4, pady=4, sticky="ew")
+        for c in range(3):
+            grid_st.grid_columnconfigure(c, weight=1)
 
         # Section A: Batch Scan Sampai (per 500)
         tk.Label(
@@ -1420,6 +1443,26 @@ class JnTAutoDataApp(tk.Tk):
         self.lbl_prev_count = tk.Label(filt_bar, text="0 baris", bg=BG_CARD, fg=TEXT_MUTED, font=("Segoe UI", 9))
         self.lbl_prev_count.pack(side="right")
 
+        # Quick Copy Batch Status Ter-update (per 1000) directly from FIX DATA
+        self.s2_status_batch_bar = tk.Frame(prev_card, bg="#F5F3FF", highlightbackground="#DDD6FE", highlightthickness=1)
+        self.s2_status_batch_bar.pack(fill="x", padx=12, pady=(0, 6))
+        tk.Label(
+            self.s2_status_batch_bar,
+            text="Copy Batch Status Ter-update (per 1.000) dari FIX DATA:",
+            bg="#F5F3FF",
+            fg="#5B21B6",
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="left", padx=(8, 6), pady=4)
+        self.s2_status_batch_btns = tk.Frame(self.s2_status_batch_bar, bg="#F5F3FF")
+        self.s2_status_batch_btns.pack(side="left", fill="x", expand=True, pady=3)
+        tk.Label(
+            self.s2_status_batch_btns,
+            text="(Proses Tahap 2 untuk memunculkan tombol Copy Batch per 1.000)",
+            bg="#F5F3FF",
+            fg=TEXT_MUTED,
+            font=("Segoe UI", 8, "italic"),
+        ).pack(side="left")
+
         tbl_wrap = tk.Frame(prev_card, bg=BG_CARD)
         tbl_wrap.pack(fill="both", expand=True, padx=12, pady=(0, 10))
 
@@ -1557,6 +1600,7 @@ class JnTAutoDataApp(tk.Tk):
         self._busy = False
         self.btn_run_s2.config(state="normal", text="▶  Proses Gabung & Validasi")
         self.stage2_result = res
+        self._refresh_stage2_status_batches()
         self._refresh_preview_table()
         self._refresh_dashboard_tab()
         if self.status_records_map:
@@ -1599,6 +1643,31 @@ class JnTAutoDataApp(tk.Tk):
         self.btn_run_s2.config(state="normal", text="▶  Proses Gabung & Validasi")
         self._set_status("Terjadi kesalahan saat memproses data.", 0)
         messagebox.showerror("Error Proses Data", str(exc))
+
+    def _refresh_stage2_status_batches(self):
+        for w in self.s2_status_batch_btns.winfo_children():
+            w.destroy()
+        if not self.stage2_result or not self.stage2_result.fix_rows:
+            tk.Label(
+                self.s2_status_batch_btns,
+                text="(Proses Tahap 2 untuk memunculkan tombol Copy Batch per 1.000)",
+                bg="#F5F3FF",
+                fg=TEXT_MUTED,
+                font=("Segoe UI", 8, "italic"),
+            ).pack(side="left")
+            return
+        b_size = int(self.config_data.get("batch_status_terupdate", 1000))
+        wbs = [r["No. Waybill"] for r in self.stage2_result.fix_rows]
+        batches = chunk_list(wbs, b_size)
+        for i, batch in enumerate(batches):
+            start_n = i * b_size + 1
+            end_n = start_n + len(batch) - 1
+            lbl_text = f"Copy Status Batch {i+1} ({start_n}-{end_n})"
+            btn = self._make_button(
+                self.s2_status_batch_btns, lbl_text, None, bg="#6D28D9", padx=10, pady=3, font_size=8
+            )
+            btn.config(command=lambda b=batch, b_btn=btn, idx=i + 1: self._copy_batch(b, b_btn, f"FIX Status Batch {idx}"))
+            btn.pack(side="left", padx=3)
 
     def _refresh_preview_table(self):
         for item in self.tree_preview.get_children():
@@ -2474,19 +2543,23 @@ class JnTAutoDataApp(tk.Tk):
         # Section 2: Batch Size
         tk.Label(
             inner,
-            text="2. Ukuran Batch Tahap 1",
+            text="2. Ukuran Batch Penarikan Data",
             bg=BG_CARD,
             fg=TEXT_DARK,
             font=("Segoe UI", 11, "bold"),
         ).grid(row=4, column=0, columnspan=3, sticky="w", pady=(0, 8))
 
-        tk.Label(inner, text="Batch Cek Scan Sampai (default 500):", bg=BG_CARD, fg=TEXT_MUTED).grid(row=5, column=0, sticky="w", pady=4)
-        self.var_cfg_b500 = tk.StringVar(value=str(self.config_data["batch_scan_sampai"]))
-        ttk.Entry(inner, textvariable=self.var_cfg_b500, width=10).grid(row=5, column=1, sticky="w", padx=10, pady=4)
+        tk.Label(inner, text="Batch Cek Status Ter-update (default 1000):", bg=BG_CARD, fg=TEXT_MUTED).grid(row=5, column=0, sticky="w", pady=4)
+        self.var_cfg_b1000 = tk.StringVar(value=str(self.config_data.get("batch_status_terupdate", 1000)))
+        ttk.Entry(inner, textvariable=self.var_cfg_b1000, width=10).grid(row=5, column=1, sticky="w", padx=10, pady=4)
 
-        tk.Label(inner, text="Batch Cek Monitoring Delivery (default 200):", bg=BG_CARD, fg=TEXT_MUTED).grid(row=6, column=0, sticky="w", pady=4)
+        tk.Label(inner, text="Batch Cek Scan Sampai (default 500):", bg=BG_CARD, fg=TEXT_MUTED).grid(row=6, column=0, sticky="w", pady=4)
+        self.var_cfg_b500 = tk.StringVar(value=str(self.config_data["batch_scan_sampai"]))
+        ttk.Entry(inner, textvariable=self.var_cfg_b500, width=10).grid(row=6, column=1, sticky="w", padx=10, pady=4)
+
+        tk.Label(inner, text="Batch Cek Monitoring Delivery (default 200):", bg=BG_CARD, fg=TEXT_MUTED).grid(row=7, column=0, sticky="w", pady=4)
         self.var_cfg_b200 = tk.StringVar(value=str(self.config_data["batch_monitoring_delivery"]))
-        ttk.Entry(inner, textvariable=self.var_cfg_b200, width=10).grid(row=6, column=1, sticky="w", padx=10, pady=4)
+        ttk.Entry(inner, textvariable=self.var_cfg_b200, width=10).grid(row=7, column=1, sticky="w", padx=10, pady=4)
 
         # Section 3: Filter Cerdas Tahap 1
         tk.Label(
@@ -2495,7 +2568,7 @@ class JnTAutoDataApp(tk.Tk):
             bg=BG_CARD,
             fg=TEXT_DARK,
             font=("Segoe UI", 11, "bold"),
-        ).grid(row=7, column=0, columnspan=3, sticky="w", pady=(14, 8))
+        ).grid(row=8, column=0, columnspan=3, sticky="w", pady=(14, 8))
 
         self.var_cfg_filter = tk.BooleanVar(value=bool(self.config_data["enable_smart_filter"]))
         tk.Checkbutton(
@@ -2505,11 +2578,11 @@ class JnTAutoDataApp(tk.Tk):
             bg=BG_CARD,
             fg=TEXT_DARK,
             activebackground=BG_CARD,
-        ).grid(row=8, column=0, columnspan=3, sticky="w", pady=4)
+        ).grid(row=9, column=0, columnspan=3, sticky="w", pady=4)
 
-        tk.Label(inner, text="Prefix Resi yang Diterima (pisah koma):", bg=BG_CARD, fg=TEXT_MUTED).grid(row=9, column=0, sticky="w", pady=4)
+        tk.Label(inner, text="Prefix Resi yang Diterima (pisah koma):", bg=BG_CARD, fg=TEXT_MUTED).grid(row=10, column=0, sticky="w", pady=4)
         self.var_cfg_prefixes = tk.StringVar(value=", ".join(self.config_data["allowed_prefixes"]))
-        ttk.Entry(inner, textvariable=self.var_cfg_prefixes, width=32).grid(row=9, column=1, columnspan=2, sticky="w", padx=10, pady=4)
+        ttk.Entry(inner, textvariable=self.var_cfg_prefixes, width=32).grid(row=10, column=1, columnspan=2, sticky="w", padx=10, pady=4)
 
         self.var_cfg_num_ok = tk.BooleanVar(value=bool(self.config_data["allow_numeric_waybill"]))
         tk.Checkbutton(
@@ -2519,10 +2592,10 @@ class JnTAutoDataApp(tk.Tk):
             bg=BG_CARD,
             fg=TEXT_DARK,
             activebackground=BG_CARD,
-        ).grid(row=10, column=0, columnspan=3, sticky="w", pady=4)
+        ).grid(row=11, column=0, columnspan=3, sticky="w", pady=4)
 
         num_range = tk.Frame(inner, bg=BG_CARD)
-        num_range.grid(row=11, column=0, columnspan=3, sticky="w", pady=4)
+        num_range.grid(row=12, column=0, columnspan=3, sticky="w", pady=4)
         tk.Label(num_range, text="Panjang digit resi angka: Min", bg=BG_CARD, fg=TEXT_MUTED).pack(side="left")
         self.var_cfg_nmin = tk.StringVar(value=str(self.config_data["numeric_min_digits"]))
         ttk.Entry(num_range, textvariable=self.var_cfg_nmin, width=6).pack(side="left", padx=6)
@@ -2538,7 +2611,7 @@ class JnTAutoDataApp(tk.Tk):
             bg=BG_CARD,
             fg=TEXT_DARK,
             font=("Segoe UI", 11, "bold"),
-        ).grid(row=12, column=0, columnspan=3, sticky="w", pady=(16, 6))
+        ).grid(row=13, column=0, columnspan=3, sticky="w", pady=(16, 6))
 
         self.var_cfg_auto_upd = tk.BooleanVar(value=bool(self.config_data.get("auto_update", True)))
         tk.Checkbutton(
@@ -2548,11 +2621,11 @@ class JnTAutoDataApp(tk.Tk):
             bg=BG_CARD,
             fg=TEXT_DARK,
             activebackground=BG_CARD,
-        ).grid(row=13, column=0, columnspan=3, sticky="w", pady=4)
+        ).grid(row=14, column=0, columnspan=3, sticky="w", pady=4)
 
         # Save / Reset Buttons
         btn_cfg = tk.Frame(inner, bg=BG_CARD)
-        btn_cfg.grid(row=14, column=0, columnspan=3, sticky="w", pady=(18, 0))
+        btn_cfg.grid(row=15, column=0, columnspan=3, sticky="w", pady=(18, 0))
         self._make_button(btn_cfg, "💾 Simpan Pengaturan", self._save_settings, bg=SUCCESS, padx=16, pady=8).pack(side="left", padx=(0, 10))
         self._make_button(btn_cfg, "↺ Reset Default", self._reset_settings, bg="#64748B", padx=14, pady=8).pack(side="left", padx=(0, 10))
         self._make_button(btn_cfg, "↻ Cek Update Sekarang", lambda: self._check_updates_async(manual=True), bg=PRIMARY, padx=14, pady=8).pack(side="left")
@@ -2577,13 +2650,14 @@ class JnTAutoDataApp(tk.Tk):
         try:
             safe_max = int(self.var_cfg_safe.get().strip())
             warn_max = int(self.var_cfg_warn.get().strip())
+            b1000 = int(self.var_cfg_b1000.get().strip())
             b500 = int(self.var_cfg_b500.get().strip())
             b200 = int(self.var_cfg_b200.get().strip())
             nmin = int(self.var_cfg_nmin.get().strip())
             nmax = int(self.var_cfg_nmax.get().strip())
             if safe_max < 0 or warn_max < safe_max:
                 raise ValueError("Batas hari 'Perhatian' harus >= batas hari 'Aman'.")
-            if b500 < 1 or b200 < 1:
+            if b1000 < 1 or b500 < 1 or b200 < 1:
                 raise ValueError("Ukuran batch minimal 1.")
             if nmin < 1 or nmax < nmin:
                 raise ValueError("Rentang digit resi angka tidak valid.")
@@ -2596,6 +2670,7 @@ class JnTAutoDataApp(tk.Tk):
             {
                 "stuck_safe_max": safe_max,
                 "stuck_warn_max": warn_max,
+                "batch_status_terupdate": b1000,
                 "batch_scan_sampai": b500,
                 "batch_monitoring_delivery": b200,
                 "enable_smart_filter": bool(self.var_cfg_filter.get()),
@@ -2608,6 +2683,7 @@ class JnTAutoDataApp(tk.Tk):
         )
         save_config(self.config_data)
         self._update_formula_preview()
+        self._refresh_stage2_status_batches()
         self._set_status("Pengaturan tersimpan.", 100)
         messagebox.showinfo("Tersimpan", "Pengaturan berhasil disimpan dan langsung berlaku untuk proses berikutnya.")
 
@@ -2616,6 +2692,7 @@ class JnTAutoDataApp(tk.Tk):
         save_config(self.config_data)
         self.var_cfg_safe.set(str(self.config_data["stuck_safe_max"]))
         self.var_cfg_warn.set(str(self.config_data["stuck_warn_max"]))
+        self.var_cfg_b1000.set(str(self.config_data["batch_status_terupdate"]))
         self.var_cfg_b500.set(str(self.config_data["batch_scan_sampai"]))
         self.var_cfg_b200.set(str(self.config_data["batch_monitoring_delivery"]))
         self.var_cfg_filter.set(bool(self.config_data["enable_smart_filter"]))
@@ -2625,6 +2702,7 @@ class JnTAutoDataApp(tk.Tk):
         self.var_cfg_nmax.set(str(self.config_data["numeric_max_digits"]))
         self.var_cfg_auto_upd.set(bool(self.config_data.get("auto_update", True)))
         self._update_formula_preview()
+        self._refresh_stage2_status_batches()
         self._set_status("Pengaturan dikembalikan ke default.", 100)
 
     # =========================================================================

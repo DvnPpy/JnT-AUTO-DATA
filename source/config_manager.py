@@ -5,6 +5,7 @@ from copy import deepcopy
 DEFAULT_CONFIG = {
     "stuck_safe_max": 2,
     "stuck_warn_max": 4,
+    "batch_status_terupdate": 1000,
     "batch_scan_sampai": 500,
     "batch_monitoring_delivery": 200,
     "enable_smart_filter": True,

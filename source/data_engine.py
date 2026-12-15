@@ -100,6 +100,7 @@ class Stage1Result:
     only_new_mode: bool = True
     duplicates: List[Tuple[str, int, str]] = field(default_factory=list)
     anomalies: List[AnomalyRecord] = field(default_factory=list)
+    batches_status_terupdate: List[List[str]] = field(default_factory=list)
     batches_sampai: List[List[str]] = field(default_factory=list)
     batches_delivery: List[List[str]] = field(default_factory=list)
     column_counts: Dict[str, int] = field(default_factory=dict)
@@ -548,6 +549,7 @@ def process_stage1_from_sheet_datasets(
     else:
         res.valid_waybills = list(res.all_valid_waybills)
 
+    res.batches_status_terupdate = chunk_list(res.valid_waybills, config.get("batch_status_terupdate", 1000))
     res.batches_sampai = chunk_list(res.valid_waybills, config.get("batch_scan_sampai", 500))
     res.batches_delivery = chunk_list(res.valid_waybills, config.get("batch_monitoring_delivery", 200))
     return res
@@ -1516,7 +1518,7 @@ def export_stage2_excel(
 
 
 def export_stage1_batches_excel(res: Stage1Result, output_path: str) -> str:
-    """Export cleaned Stage 1 waybills and ready-to-use batches (per 500 & per 200) to Excel."""
+    """Export cleaned Stage 1 waybills and ready-to-use batches (per 1000, 500 & 200) to Excel."""
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "BATCH SIAP CEK"
@@ -1525,8 +1527,10 @@ def export_stage1_batches_excel(res: Stage1Result, output_path: str) -> str:
     border = Border(left=thin, right=thin, top=thin, bottom=thin)
     body_font = Font(name="Calibri", size=10, color="111827")
 
-    # Build headers: Col A = Semua Resi Valid, then Scan Sampai Batches, then Delivery Batches
+    # Build headers: Col A = Semua Resi Valid, then Status Ter-update (1000), Scan Sampai (500), Delivery (200)
     headers = ["Resi Valid Unik"]
+    for i in range(len(res.batches_status_terupdate)):
+        headers.append(f"Status Ter-update Batch {i+1}")
     for i in range(len(res.batches_sampai)):
         headers.append(f"Scan Sampai Batch {i+1}")
     for i in range(len(res.batches_delivery)):
@@ -1538,6 +1542,8 @@ def export_stage1_batches_excel(res: Stage1Result, output_path: str) -> str:
     max_len = len(res.valid_waybills)
     for r_i in range(max_len):
         row = [res.valid_waybills[r_i]]
+        for b in res.batches_status_terupdate:
+            row.append(b[r_i] if r_i < len(b) else None)
         for b in res.batches_sampai:
             row.append(b[r_i] if r_i < len(b) else None)
         for b in res.batches_delivery:
